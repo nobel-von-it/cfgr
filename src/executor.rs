@@ -1,0 +1,758 @@
+use crate::hooks;
+use crate::model::LinkMode;
+use crate::planner::{Action, ConflictKind, ResolvedHook};
+use crate::state::{InstalledEntry, InstalledRecipe, State};
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictResolution {
+    BackupAndReplace,
+    Overwrite,
+    Skip,
+    Abort,
+}
+
+pub trait ConflictResolver {
+    fn resolve(&self, action: &Action) -> Result<ConflictResolution, ExecError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InteractiveResolver;
+
+impl ConflictResolver for InteractiveResolver {
+    fn resolve(&self, action: &Action) -> Result<ConflictResolution, ExecError> {
+        if !io::stdin().is_terminal() {
+            return Err(ExecError::NonInteractiveConflict(conflict_dst(action)));
+        }
+
+        let Action::Conflict {
+            recipe,
+            src,
+            dst,
+            kind,
+            ..
+        } = action
+        else {
+            return Err(ExecError::Internal(
+                "resolver called with non-conflict action".to_string(),
+            ));
+        };
+
+        let options = vec![
+            "Backup and replace".to_string(),
+            "Overwrite".to_string(),
+            "Skip".to_string(),
+            "Abort".to_string(),
+        ];
+        let prompt = format!(
+            "[{recipe}] conflict at {} ({}). Source: {}. Choose action",
+            dst.display(),
+            describe_conflict(kind),
+            src.display()
+        );
+
+        let choice = inquirers::widgets::Select::new(prompt, options)
+            .prompt()
+            .map_err(|e| ExecError::Prompt(e.to_string()))?;
+
+        Ok(match choice.as_str() {
+            "Backup and replace" => ConflictResolution::BackupAndReplace,
+            "Overwrite" => ConflictResolution::Overwrite,
+            "Skip" => ConflictResolution::Skip,
+            "Abort" => ConflictResolution::Abort,
+            _ => return Err(ExecError::Prompt("unknown selection".to_string())),
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Conflict at {0} requires interactive resolution, but no TTY is available")]
+    NonInteractiveConflict(PathBuf),
+    #[error("Prompt error: {0}")]
+    Prompt(String),
+    #[error("Operation aborted by user")]
+    Aborted,
+    #[error(
+        "Recipe '{0}' is not reversible (contains shell hooks); use --force to remove managed files only"
+    )]
+    NotReversible(String),
+    #[error("Recipe '{0}' is not installed")]
+    NotInstalled(String),
+    #[error("Hook failed: {0}")]
+    Hook(String),
+    #[error("Internal executor error: {0}")]
+    Internal(String),
+}
+
+pub fn execute_plan(
+    plan: &[Action],
+    state: &mut State,
+    backup_root: &Path,
+    resolver: &dyn ConflictResolver,
+) -> Result<(), ExecError> {
+    for action in plan {
+        match action {
+            Action::RunPreHook { recipe, hook } | Action::RunPostHook { recipe, hook } => {
+                ensure_recipe_state(state, recipe);
+                if matches!(hook, ResolvedHook::Shell { .. })
+                    && let Some(installed) = state.installed.get_mut(recipe)
+                {
+                    installed.reversible = false;
+                }
+                hooks::run_hook(hook)
+                    .map(|_| ())
+                    .map_err(|e| ExecError::Hook(e.to_string()))?;
+            }
+            Action::Skip { .. } => {}
+            Action::Symlink { recipe, src, dst } => {
+                apply_link(recipe, src, dst, LinkMode::Symlink, None, state)?;
+            }
+            Action::Copy { recipe, src, dst } => {
+                apply_link(recipe, src, dst, LinkMode::Copy, None, state)?;
+            }
+            Action::Conflict {
+                recipe,
+                src,
+                dst,
+                mode,
+                ..
+            } => match resolver.resolve(action)? {
+                ConflictResolution::Skip => {}
+                ConflictResolution::Abort => return Err(ExecError::Aborted),
+                ConflictResolution::Overwrite => {
+                    remove_existing(dst)?;
+                    apply_link(recipe, src, dst, *mode, None, state)?;
+                }
+                ConflictResolution::BackupAndReplace => {
+                    let backup = backup_existing(dst, backup_root, recipe)?;
+                    remove_existing(dst)?;
+                    apply_link(recipe, src, dst, *mode, Some(backup), state)?;
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_recipes(names: &[String], state: &mut State, force: bool) -> Result<(), ExecError> {
+    for name in names {
+        let installed = state
+            .installed
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ExecError::NotInstalled(name.clone()))?;
+
+        if !installed.reversible && !force {
+            return Err(ExecError::NotReversible(name.clone()));
+        }
+
+        for entry in installed.entries.iter().rev() {
+            remove_managed_entry(entry)?;
+        }
+        for entry in &installed.entries {
+            if let Some(backup) = &entry.backup {
+                restore_backup(backup, &entry.dst)?;
+            }
+        }
+        state.installed.remove(name);
+    }
+    Ok(())
+}
+
+fn ensure_recipe_state(state: &mut State, recipe: &str) {
+    state
+        .installed
+        .entry(recipe.to_string())
+        .or_insert_with(|| InstalledRecipe {
+            reversible: true,
+            entries: Vec::new(),
+        });
+}
+
+pub fn mark_recipe_reversibility(state: &mut State, recipe: &str, reversible: bool) {
+    let installed = state
+        .installed
+        .entry(recipe.to_string())
+        .or_insert_with(|| InstalledRecipe {
+            reversible: true,
+            entries: Vec::new(),
+        });
+    installed.reversible = reversible;
+}
+
+fn apply_link(
+    recipe: &str,
+    src: &Path,
+    dst: &Path,
+    mode: LinkMode,
+    backup: Option<PathBuf>,
+    state: &mut State,
+) -> Result<(), ExecError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|source| ExecError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    match mode {
+        LinkMode::Symlink => {
+            if is_correct_symlink(src, dst) {
+                record_entry(state, recipe, src, dst, mode, backup);
+                return Ok(());
+            }
+            if path_exists_no_follow(dst) {
+                return Err(ExecError::Internal(format!(
+                    "destination exists unexpectedly: {}",
+                    dst.display()
+                )));
+            }
+            unix_symlink(src, dst)?;
+        }
+        LinkMode::Copy => {
+            if path_exists_no_follow(dst) {
+                return Err(ExecError::Internal(format!(
+                    "destination exists unexpectedly: {}",
+                    dst.display()
+                )));
+            }
+            copy_path(src, dst)?;
+        }
+    }
+
+    record_entry(state, recipe, src, dst, mode, backup);
+    Ok(())
+}
+
+fn record_entry(
+    state: &mut State,
+    recipe: &str,
+    src: &Path,
+    dst: &Path,
+    mode: LinkMode,
+    backup: Option<PathBuf>,
+) {
+    let installed = state
+        .installed
+        .entry(recipe.to_string())
+        .or_insert_with(|| InstalledRecipe {
+            reversible: true,
+            entries: Vec::new(),
+        });
+
+    if let Some(existing) = installed.entries.iter_mut().find(|e| e.dst == dst) {
+        existing.src = src.to_path_buf();
+        existing.mode = mode;
+        if backup.is_some() {
+            existing.backup = backup;
+        }
+        return;
+    }
+
+    installed.entries.push(InstalledEntry {
+        src: src.to_path_buf(),
+        dst: dst.to_path_buf(),
+        mode,
+        backup,
+    });
+}
+
+fn remove_managed_entry(entry: &InstalledEntry) -> Result<(), ExecError> {
+    let dst = &entry.dst;
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ExecError::Io {
+                path: dst.clone(),
+                source,
+            });
+        }
+    };
+
+    let ft = meta.file_type();
+    if ft.is_symlink() || ft.is_file() {
+        fs::remove_file(dst).map_err(|source| ExecError::Io {
+            path: dst.clone(),
+            source,
+        })?;
+        return Ok(());
+    }
+    if ft.is_dir() {
+        if entry.mode == LinkMode::Copy {
+            fs::remove_dir_all(dst).map_err(|source| ExecError::Io {
+                path: dst.clone(),
+                source,
+            })?;
+            return Ok(());
+        }
+        return Err(ExecError::Internal(format!(
+            "refusing to remove real directory for non-copy entry: {}",
+            dst.display()
+        )));
+    }
+    Ok(())
+}
+
+fn restore_backup(backup: &Path, dst: &Path) -> Result<(), ExecError> {
+    if !path_exists_no_follow(backup) {
+        return Err(ExecError::Internal(format!(
+            "backup missing for restore: {}",
+            backup.display()
+        )));
+    }
+    if path_exists_no_follow(dst) {
+        remove_existing(dst)?;
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|source| ExecError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::rename(backup, dst).map_err(|source| ExecError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })
+}
+
+fn backup_existing(dst: &Path, backup_root: &Path, recipe: &str) -> Result<PathBuf, ExecError> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let safe_name = dst
+        .to_string_lossy()
+        .replace('/', "_")
+        .trim_start_matches('_')
+        .to_string();
+    let backup_dir = backup_root.join(recipe);
+    fs::create_dir_all(&backup_dir).map_err(|source| ExecError::Io {
+        path: backup_dir.clone(),
+        source,
+    })?;
+    let backup_path = backup_dir.join(format!("{stamp}_{safe_name}"));
+    fs::rename(dst, &backup_path).map_err(|source| ExecError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    Ok(backup_path)
+}
+
+fn remove_existing(path: &Path) -> Result<(), ExecError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(ExecError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let ft = meta.file_type();
+    if ft.is_dir() && !ft.is_symlink() {
+        fs::remove_dir_all(path).map_err(|source| ExecError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    } else {
+        fs::remove_file(path).map_err(|source| ExecError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_path(src: &Path, dst: &Path) -> Result<(), ExecError> {
+    let meta = fs::symlink_metadata(src).map_err(|source| ExecError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        copy_dir_recursive(src, dst)
+    } else if ft.is_file() {
+        fs::copy(src, dst)
+            .map(|_| ())
+            .map_err(|source| ExecError::Io {
+                path: dst.to_path_buf(),
+                source,
+            })
+    } else if ft.is_symlink() {
+        let target = fs::read_link(src).map_err(|source| ExecError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        unix_symlink(&target, dst)
+    } else {
+        Err(ExecError::Internal(format!(
+            "unsupported source file type: {}",
+            src.display()
+        )))
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ExecError> {
+    fs::create_dir_all(dst).map_err(|source| ExecError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    for entry in fs::read_dir(src).map_err(|source| ExecError::Io {
+        path: src.to_path_buf(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| ExecError::Io {
+            path: src.to_path_buf(),
+            source,
+        })?;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        copy_path(&child_src, &child_dst)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unix_symlink(src: &Path, dst: &Path) -> Result<(), ExecError> {
+    std::os::unix::fs::symlink(src, dst).map_err(|source| ExecError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(not(unix))]
+fn unix_symlink(_src: &Path, dst: &Path) -> Result<(), ExecError> {
+    Err(ExecError::Internal(format!(
+        "symlinks are not supported on this platform: {}",
+        dst.display()
+    )))
+}
+
+fn is_correct_symlink(src: &Path, dst: &Path) -> bool {
+    let meta = match fs::symlink_metadata(dst) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let target = match fs::read_link(dst) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let resolved = if target.is_absolute() {
+        target
+    } else {
+        dst.parent().unwrap_or_else(|| Path::new("")).join(target)
+    };
+    paths_equivalent(&resolved, src)
+}
+
+fn path_exists_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn paths_equivalent(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => normalize_lexical(a) == normalize_lexical(b),
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn describe_conflict(kind: &ConflictKind) -> String {
+    match kind {
+        ConflictKind::OwnedByOtherRecipe(name) => format!("owned by other recipe: {name}"),
+        ConflictKind::ForeignSymlink(p) => format!("foreign symlink -> {}", p.display()),
+        ConflictKind::RealFileOrDir => "real file or directory".to_string(),
+        ConflictKind::BrokenSymlink(p) => format!("broken symlink -> {}", p.display()),
+    }
+}
+
+fn conflict_dst(action: &Action) -> PathBuf {
+    match action {
+        Action::Conflict { dst, .. } => dst.clone(),
+        _ => PathBuf::from("<unknown>"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planner::Action;
+
+    struct FixedResolver(ConflictResolution);
+    impl ConflictResolver for FixedResolver {
+        fn resolve(&self, _action: &Action) -> Result<ConflictResolution, ExecError> {
+            Ok(self.0)
+        }
+    }
+
+    fn base_state() -> State {
+        State::default()
+    }
+
+    #[test]
+    fn exe_01_autocreate_parent_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "hi").unwrap();
+        let dst = tmp.path().join("home/a/b/c/conf");
+        let mut state = base_state();
+        let plan = vec![Action::Symlink {
+            recipe: "r".to_string(),
+            src: src.clone(),
+            dst: dst.clone(),
+        }];
+        execute_plan(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::Abort),
+        )
+        .unwrap();
+        assert!(dst.is_symlink());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "hi");
+        let installed = state.installed.get("r").unwrap();
+        assert_eq!(installed.entries.len(), 1);
+        assert_eq!(installed.entries[0].dst, dst);
+    }
+
+    #[test]
+    fn exe_02_copy_file_and_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_file = tmp.path().join("src/file.txt");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "file").unwrap();
+        let src_dir = tmp.path().join("src/dir");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("a.txt"), "A").unwrap();
+        let dst_file = tmp.path().join("home/file.txt");
+        let dst_dir = tmp.path().join("home/dir");
+        let mut state = base_state();
+        let plan = vec![
+            Action::Copy {
+                recipe: "r".to_string(),
+                src: src_file.clone(),
+                dst: dst_file.clone(),
+            },
+            Action::Copy {
+                recipe: "r".to_string(),
+                src: src_dir.clone(),
+                dst: dst_dir.clone(),
+            },
+        ];
+        execute_plan(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::Abort),
+        )
+        .unwrap();
+        assert!(dst_file.is_file());
+        assert!(
+            !fs::symlink_metadata(&dst_file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "file");
+        assert!(dst_dir.is_dir());
+        assert_eq!(fs::read_to_string(dst_dir.join("a.txt")).unwrap(), "A");
+    }
+
+    #[test]
+    fn exe_03_conflict_backup_and_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "new").unwrap();
+        let dst = tmp.path().join("home/conf");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, "old").unwrap();
+        let mut state = base_state();
+        let plan = vec![Action::Conflict {
+            recipe: "r".to_string(),
+            src: src.clone(),
+            dst: dst.clone(),
+            mode: LinkMode::Symlink,
+            kind: ConflictKind::RealFileOrDir,
+        }];
+        let backup_root = tmp.path().join("backup");
+        execute_plan(
+            &plan,
+            &mut state,
+            &backup_root,
+            &FixedResolver(ConflictResolution::BackupAndReplace),
+        )
+        .unwrap();
+        assert!(dst.is_symlink());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        let entry = &state.installed.get("r").unwrap().entries[0];
+        let backup = entry.backup.as_ref().unwrap();
+        assert!(backup.exists());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "old");
+    }
+
+    #[test]
+    fn exe_04_conflict_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "new").unwrap();
+        let dst = tmp.path().join("home/conf");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, "old").unwrap();
+        let mut state = base_state();
+        let plan = vec![Action::Conflict {
+            recipe: "r".to_string(),
+            src,
+            dst: dst.clone(),
+            mode: LinkMode::Symlink,
+            kind: ConflictKind::RealFileOrDir,
+        }];
+        execute_plan(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::Skip),
+        )
+        .unwrap();
+        assert!(dst.is_file());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+        assert!(!state.installed.contains_key("r"));
+    }
+
+    #[test]
+    fn exe_05_conflict_abort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "new").unwrap();
+        let dst = tmp.path().join("home/conf");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, "old").unwrap();
+        let mut state = base_state();
+        let plan = vec![Action::Conflict {
+            recipe: "r".to_string(),
+            src,
+            dst: dst.clone(),
+            mode: LinkMode::Symlink,
+            kind: ConflictKind::RealFileOrDir,
+        }];
+        let err = execute_plan(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::Abort),
+        )
+        .unwrap_err();
+        match err {
+            ExecError::Aborted => {}
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+    }
+
+    #[test]
+    fn exe_06_remove_restores_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "new").unwrap();
+        let dst = tmp.path().join("home/conf");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&dst, "old").unwrap();
+        let mut state = base_state();
+        let plan = vec![Action::Conflict {
+            recipe: "r".to_string(),
+            src: src.clone(),
+            dst: dst.clone(),
+            mode: LinkMode::Symlink,
+            kind: ConflictKind::RealFileOrDir,
+        }];
+        execute_plan(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::BackupAndReplace),
+        )
+        .unwrap();
+        remove_recipes(&["r".to_string()], &mut state, false).unwrap();
+        assert!(dst.is_file());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "old");
+        assert!(!state.installed.contains_key("r"));
+    }
+
+    #[test]
+    fn exe_07_remove_not_reversible_without_force() {
+        let mut state = base_state();
+        state.installed.insert(
+            "r".to_string(),
+            InstalledRecipe {
+                reversible: false,
+                entries: vec![],
+            },
+        );
+        let err = remove_recipes(&["r".to_string()], &mut state, false).unwrap_err();
+        match err {
+            ExecError::NotReversible(name) => assert_eq!(name, "r"),
+            other => panic!("expected NotReversible, got {other:?}"),
+        }
+        assert!(state.installed.contains_key("r"));
+    }
+
+    #[test]
+    fn exe_08_remove_not_reversible_with_force() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src/conf");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "new").unwrap();
+        let dst = tmp.path().join("home/conf");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        unix_symlink(&src, &dst).unwrap();
+        let mut state = base_state();
+        state.installed.insert(
+            "r".to_string(),
+            InstalledRecipe {
+                reversible: false,
+                entries: vec![InstalledEntry {
+                    src,
+                    dst: dst.clone(),
+                    mode: LinkMode::Symlink,
+                    backup: None,
+                }],
+            },
+        );
+        remove_recipes(&["r".to_string()], &mut state, true).unwrap();
+        assert!(!path_exists_no_follow(&dst));
+        assert!(!state.installed.contains_key("r"));
+    }
+}

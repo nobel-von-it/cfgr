@@ -1,0 +1,55 @@
+# Maintainer: nobel-von-it <maksimdavydenko12@gmail.com>
+pkgname=cfgr
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Declarative dotfiles manager (convention over configuration)"
+arch=('x86_64')
+url="https://codeberg.org/nimirus/cfgr"
+license=('MIT')
+depends=('gcc-libs')
+makedepends=('cargo')
+source=()
+sha256sums=()
+options=('!lto')
+
+_prepare_project_root() {
+  # PKGBUILD lives in packaging/, project root is one level up.
+  printf '%s\n' "${CFGR_PROJECT_ROOT:-$startdir/..}"
+}
+
+_compute_target_dir() {
+  local project_root
+  project_root="$(_prepare_project_root)"
+
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    printf '%s\n' "$CARGO_TARGET_DIR"
+    return 0
+  fi
+
+  cargo metadata --format-version=1 --no-deps --manifest-path "$project_root/Cargo.toml" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'
+}
+
+build() {
+  local project_root target_dir
+  project_root="$(_prepare_project_root)"
+  target_dir="$(_compute_target_dir)"
+
+  export CARGO_TARGET_DIR="$target_dir"
+
+  cd "$project_root"
+  cargo build --release --locked
+}
+
+package() {
+  local project_root target_dir
+  project_root="$(_prepare_project_root)"
+  target_dir="$(_compute_target_dir)"
+
+  install -Dm755 "$target_dir/release/cfgr" "$pkgdir/usr/bin/cfgr"
+
+  # Install docs if present.
+  if [[ -f "$project_root/README.md" ]]; then
+    install -Dm644 "$project_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  fi
+}
