@@ -309,3 +309,55 @@ CLI (clap) + cfgr.toml (профили)
    * Поддержка `cfgr apply --profile <name>`.
 
 **DoD:** Проходят все тесты раздела 7 из `TESTS.md`. Все 5 спринтов собраны, `cargo test` и `cargo clippy` зеленые.
+
+---
+
+## Спринт 6: Папка `profiles/`, абстракция `pkg.rs` и батчинг пакетов
+
+**Цель:** Перевести профили в `profiles/*.toml`, добавить управление пакетами на уровне рецептов и профилей, интегрировать проверку `requires.bins` с запланированными пакетами.
+
+### Новые структуры и модуль `pkg.rs`
+- `profiles/<name>.toml` → `Profile { extends: Vec<String>, recipes: Vec<String>, packages: Vec<String> }`.
+- В `Recipe` добавить поле `packages: Vec<String>` (с `#[serde(default)]`).
+- Модуль `pkg.rs`:
+  - `pub enum BinCheck { Provided, NotProvided, Unknown }`
+  - `pub trait PackageManager`:
+    - `fn name(&self) -> &'static str;`
+- `fn filter_installed(&self, pkgs: &[String]) -> Result<HashSet<String>>;`
+- `fn install(&self, pkgs: &[String]) -> Result<()>;`
+- `fn list_explicit(&self) -> Result<HashSet<String>>;`
+- `fn check_provides(&self, pkgs: &[String], bin: &str) -> BinCheck;`
+- Реализации для Arch (`Paru`, `Yay`, `Pacman` с `sudo` на `install` и `pacman -Fl` для `check_provides`).
+- Детектор `detect_package_manager()`: сначала проверяет `CFGR_PKG_MANAGER` (ошибка на `Plan`, если бинарника нет в `$PATH`), иначе автодетект `paru` -> `yay` -> `pacman`.
+
+### Изменения в `planner.rs` и `executor.rs`
+- Разворачивание `profiles/<name>.toml` через `extends` (DAG с проверкой циклов).
+- Сбор всех `packages` из профиля и выбранных рецептов в единый `HashSet`, фильтрация через `pm.filter_installed()` → `missing_pkgs`.
+- Проверка `requires.bins`:
+- Если бинарник отсутствует в `$PATH`, но `missing_pkgs` не пуст → вызов `pm.check_provides(&missing_pkgs, bin)`:
+- `Provided` → ок.
+- `NotProvided` → ошибка на фазе `Plan`.
+- `Unknown` → `[WARN]` в плане + добавление `Action::VerifyBins(Vec<String>)` сразу после `Action::InstallPackages`.
+- Новые варианты `Action`:
+- `Action::InstallPackages(Vec<String>)` — всегда первый в плане.
+- `Action::VerifyBins(Vec<String>)` — сразу после установки пакетов, до хуков и симлинков.
+
+**Критерий готовности:** `cfgr apply --profile desktop --dry-run` разворачивает `extends`, показывает единый батч `InstallPackages`, корректно обрабатывает `BinCheck::Unknown` через `VerifyBins` и не падает на свежей системе без базы `pacman -Fy`.
+
+---
+
+## Спринт 7: Refcounting пакетов в `state.toml` и `cfgr doctor`
+
+**Цель:** Безопасный учет установленных `cfgr` пакетов и диагностика «лишних» явно установленных пакетов в системе.
+
+- **Расширение `state.toml`:**
+- Хранить привязку `recipe/profile -> packages` и список `managed_packages` с флагом `owned: bool` (`true`, только если пакет был установлен самим `cfgr`, а не присутствовал в системе заранее).
+- **Команда `cfgr doctor`:**
+- Вызывает `pm.list_explicit()` (`pacman -Qqe`).
+- Вычитает объединение всех пакетов из активных профилей и рецептов.
+- Выводит список «неучтенных» явно установленных пакетов (кандидаты на добавление в профиль или удаление вручную).
+- **Опциональная очистка (`cfgr remove <name> --purge-packages`):**
+- Удаляет пакет только если он не используется ни одним другим активным рецептом/профилем в `state.toml` и имеет `owned = true`.
+
+**Критерий готовности:** `cfgr doctor` выводит только неучтенные явно установленные пакеты без шума от транзитивных зависимостей; `state.toml` корректно считает ссылки при пересечении пакетов между двумя рецептами.
+

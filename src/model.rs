@@ -8,6 +8,7 @@ pub struct Recipe {
     pub links: HashMap<String, LinkSpec>,
     pub depends_on: Vec<String>,
     pub requires: Requires,
+    pub packages: Vec<String>,
     pub prehook: Vec<Hook>,
     pub posthook: Vec<Hook>,
 }
@@ -54,13 +55,12 @@ pub struct Requires {
     pub paths: Vec<String>,
 }
 
-// Sprint 5: parsed from cfgr.toml.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
-pub struct GlobalConfig {
-    pub default_target_dir: Option<String>,
-    pub profiles: HashMap<String, Vec<String>>,
+pub struct Profile {
+    pub extends: Vec<String>,
+    pub recipes: Vec<String>,
+    pub packages: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -106,6 +106,7 @@ mod tests {
         assert!(recipe.depends_on.is_empty());
         assert!(recipe.requires.binaries.is_empty());
         assert!(recipe.requires.paths.is_empty());
+        assert!(recipe.packages.is_empty());
         assert!(recipe.prehook.is_empty());
         assert!(recipe.posthook.is_empty());
     }

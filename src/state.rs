@@ -1,6 +1,6 @@
 use crate::model::LinkMode;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,12 +9,38 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct State {
     pub installed: HashMap<String, InstalledRecipe>,
+    /// Packages declared by the currently active profile (if any).
+    pub profile_packages: Vec<String>,
+    /// Packages seen by cfgr, with ownership and reference counts.
+    pub managed_packages: HashMap<String, ManagedPackage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct InstalledRecipe {
     pub reversible: bool,
     pub entries: Vec<InstalledEntry>,
+    /// Packages declared by this recipe (and its dependencies' active profile).
+    pub packages: Vec<String>,
+}
+
+impl Default for InstalledRecipe {
+    fn default() -> Self {
+        Self {
+            reversible: true,
+            entries: Vec::new(),
+            packages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ManagedPackage {
+    /// True only when the package was installed by cfgr itself.
+    pub owned: bool,
+    /// Number of active installed recipes / profile referencing this package.
+    pub refcount: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +49,83 @@ pub struct InstalledEntry {
     pub dst: PathBuf,
     pub mode: LinkMode,
     pub backup: Option<PathBuf>,
+}
+
+impl State {
+    /// Records the packages declared by a recipe, keeping the list deduplicated.
+    pub fn set_recipe_packages(&mut self, recipe: &str, packages: &[String]) {
+        let installed = self
+            .installed
+            .entry(recipe.to_string())
+            .or_default();
+        installed.packages = sorted_unique(packages);
+    }
+
+    pub fn set_profile_packages(&mut self, packages: &[String]) {
+        self.profile_packages = sorted_unique(packages);
+    }
+
+    /// Recomputes reference counts from active recipes/profile and merges ownership.
+    /// `installed_by_cfgr` contains packages installed during this `apply`.
+    pub fn sync_managed_packages(&mut self, installed_by_cfgr: &HashSet<String>) {
+        let refcounts = self.refcounts();
+        let mut next: HashMap<String, ManagedPackage> = HashMap::new();
+        for (pkg, refcount) in refcounts {
+            let owned = self
+                .managed_packages
+                .get(&pkg)
+                .map(|m| m.owned)
+                .unwrap_or(false)
+                || installed_by_cfgr.contains(&pkg);
+            next.insert(pkg, ManagedPackage { owned, refcount });
+        }
+        self.managed_packages = next;
+    }
+
+    /// Reference count per package across active installed recipes and profile packages.
+    pub fn refcounts(&self) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for recipe in self.installed.values() {
+            for pkg in sorted_unique(&recipe.packages) {
+                *counts.entry(pkg).or_insert(0) += 1;
+            }
+        }
+        for pkg in sorted_unique(&self.profile_packages) {
+            *counts.entry(pkg).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Union of all packages declared by active recipes and the active profile.
+    pub fn declared_packages(&self) -> HashSet<String> {
+        self.refcounts().into_keys().collect()
+    }
+
+    /// Marks packages as installed by cfgr (ownership persists across applies).
+    pub fn mark_packages_owned(&mut self, packages: &[String]) {
+        for pkg in packages {
+            let entry = self
+                .managed_packages
+                .entry(pkg.clone())
+                .or_default();
+            entry.owned = true;
+        }
+    }
+
+    /// Drops managed-package bookkeeping entries that are no longer referenced.
+    #[allow(dead_code)]
+    pub fn prune_unreferenced_packages(&mut self) {
+        let referenced = self.declared_packages();
+        self.managed_packages
+            .retain(|pkg, _| referenced.contains(pkg));
+    }
+}
+
+fn sorted_unique(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = items.to_vec();
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +346,7 @@ mod tests {
                     mode: LinkMode::Symlink,
                     backup: Some(PathBuf::from("/backup/niri")),
                 }],
+                packages: vec!["niri".to_string()],
             },
         );
 
@@ -314,6 +418,7 @@ mod tests {
                         backup: None,
                     },
                 ],
+                ..Default::default()
             },
         );
 
@@ -324,5 +429,39 @@ mod tests {
         assert_eq!(find(&missing_dst), EntryStatus::Missing);
         assert_eq!(find(&broken_dst), EntryStatus::BrokenSymlink);
         assert_eq!(find(&modified_dst), EntryStatus::ModifiedTarget);
+    }
+
+    #[test]
+    fn t60_preinstalled_package_is_not_owned() {
+        let mut state = State::default();
+        state.set_recipe_packages("niri", &["niri".to_string()]);
+        // niri was already installed before cfgr apply => not in installed_by_cfgr.
+        state.sync_managed_packages(&HashSet::new());
+        assert_eq!(
+            state.managed_packages.get("niri"),
+            Some(&ManagedPackage {
+                owned: false,
+                refcount: 1
+            })
+        );
+    }
+
+    #[test]
+    fn t61_shared_package_refcount_drops_but_stays_positive() {
+        let mut state = State::default();
+        state.set_recipe_packages("minvim", &["neovim".to_string()]);
+        state.set_recipe_packages("litex", &["neovim".to_string()]);
+        state.sync_managed_packages(&["neovim".to_string()].into_iter().collect());
+        assert_eq!(state.managed_packages["neovim"].refcount, 2);
+        assert!(state.managed_packages["neovim"].owned);
+
+        state.installed.remove("minvim");
+        state.sync_managed_packages(&HashSet::new());
+        assert_eq!(state.managed_packages["neovim"].refcount, 1);
+        assert!(state.managed_packages["neovim"].owned);
+
+        state.installed.remove("litex");
+        state.sync_managed_packages(&HashSet::new());
+        assert!(!state.managed_packages.contains_key("neovim"));
     }
 }

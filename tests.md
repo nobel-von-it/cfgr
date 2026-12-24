@@ -112,3 +112,30 @@
 | `PRF-03` | Цикл в профилях | `a = ["b"]`, `b = ["a"]` | `Err(PlanError::CyclicProfile(_))` |
 | `PRF-04` | Несуществующий рецепт внутри профиля | `base = ["fish", "ghost"]` | `Err(PlanError::MissingRecipe("ghost"))` |
 | `STS-01` | `cfgr status` детектирует дрейф | После `apply` вручную удалить один симлинк и сломать второй | `status` возвращает `Missing` для первого и `BrokenSymlink` для второго |
+
+---
+
+## Тесты v1.1: Profiles, PackageManager, `VerifyBins` и `doctor`
+
+### Профили (`profiles/*.toml`)
+- **T49:** Загрузка `profiles/desktop.toml` с `extends = ["base"]` объединяет `recipes` и `packages` без дубликатов.
+- **T50:** Цикл в `extends` (`a.toml -> b.toml -> a.toml`) вызывает ошибку на фазе `Plan` с указанием цепочки.
+- **T51:** Указание несуществующего профиля в `extends` или `--profile` вызывает ошибку на фазе `Plan`.
+
+### Детект и батчинг пакетов (`pkg.rs` + `planner.rs`, через mock `PackageManager`)
+- **T52:** `CFGR_PKG_MANAGER` имеет приоритет над автодетектом; несуществующий бинарник в `CFGR_PKG_MANAGER` роняет `Plan`.
+- **T53:** 5 рецептов + профиль с пересекающимися `packages` генерируют ровно **один** `Action::InstallPackages` с дедуплицированным списком недостающих пакетов, стоящий первым в `Vec<Action>`.
+- **T54:** Если все пакеты уже возвращены в `filter_installed()`, `Action::InstallPackages` в план не добавляется.
+
+### Взаимодействие `requires.bins` и `missing_pkgs`
+- **T55:** Бинарника нет в `$PATH`, `missing_pkgs` пуст → ошибка `MissingBinary` на фазе `Plan`.
+- **T56:** Бинарника нет в `$PATH`, `check_provides()` вернул `BinCheck::Provided` → `Plan` проходит без `VerifyBins`.
+- **T57:** Бинарника нет в `$PATH`, `check_provides()` вернул `BinCheck::NotProvided` → ошибка на фазе `Plan`.
+- **T58:** Бинарника нет в `$PATH`, `check_provides()` вернул `BinCheck::Unknown` → в план добавляется `Action::VerifyBins` строго после `Action::InstallPackages` и до любых `Symlink`/`RunHook`.
+- **T59:** `Executor` на `Action::VerifyBins` прерывает выполнение с ошибкой до запуска хуков, если бинарник так и не появился в `$PATH`.
+
+### State refcounting и `cfgr doctor`
+- **T60:** Пакет, уже установленный в системе до `cfgr apply`, записывается с `owned = false` и игнорируется при `--purge-packages`.
+- **T61:** Два рецепта (`minvim` и `litex`) требуют `neovim`; `cfgr remove minvim --purge-packages` не удаляет `neovim`, пока активен `litex`.
+- **T62:** `cfgr doctor` возвращает точную разность `list_explicit() \ declared_packages` (транзитивные зависимости не попадают в вывод).
+

@@ -4,19 +4,25 @@ mod env;
 mod executor;
 mod hooks;
 mod model;
+mod pkg;
 mod planner;
 mod state;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Command};
-use discovery::discover_recipes;
+use discovery::{discover_recipes, load_profiles};
 use env::{SystemEnv, default_target_dir, expand_path};
-use executor::{InteractiveResolver, execute_plan, mark_recipe_reversibility, remove_recipes};
-use model::{GlobalConfig, Recipe};
-use planner::{Action, build_plan, expand_profile};
-use state::{EntryStatus, check_status, load_state, save_state_atomic};
-use std::collections::{BTreeMap, HashMap};
+use executor::{
+    InteractiveResolver, execute_plan_with_packages, mark_recipe_reversibility,
+    remove_recipes_with_packages,
+};
+use model::{Profile, Recipe};
+use planner::{
+    Action, build_plan_with_packages, expand_profile_full, resolve_order,
+};
+use state::{EntryStatus, State, check_status, load_state, save_state_atomic};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -34,8 +40,13 @@ fn main() -> Result<()> {
             profile,
             dry_run,
         } => cmd_apply(&root, &recipes, profile.as_deref(), dry_run),
-        Command::Remove { recipes, force } => cmd_remove(&recipes, force),
+        Command::Remove {
+            recipes,
+            force,
+            purge_packages,
+        } => cmd_remove(&recipes, force, purge_packages),
         Command::Status => cmd_status(),
+        Command::Doctor => cmd_doctor(&root),
     }
 }
 
@@ -70,31 +81,50 @@ fn cmd_list(root: &Path) -> Result<()> {
 fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bool) -> Result<()> {
     let all = discover_recipes(root)
         .with_context(|| format!("failed to discover recipes in {}", root.display()))?;
+    let profiles = load_profiles(root)
+        .with_context(|| format!("failed to load profiles in {}", root.display()))?;
     let env = SystemEnv;
-    let config = load_global_config(root)?;
-    let default_target = resolve_default_target_dir(&config, &env)?;
+    let default_target = default_target_dir(&env).context("failed to resolve default target dir")?;
     let state_path = default_state_path(&env)?;
     let mut state = load_state(&state_path)
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
-    let selected = resolve_selected_recipes(recipes, profile, &config, &all, &state)?;
+    let (selected, profile_packages) =
+        resolve_selected_recipes(recipes, profile, &profiles, &all, &state)?;
 
-    if selected.is_empty() {
+    if selected.is_empty() && profile_packages.is_empty() {
         anyhow::bail!("no recipes selected");
     }
 
-    let plan = build_plan(&selected, root, &default_target, &all, &state, &env)
+    let ordered = resolve_order(&selected, &all).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let declared_packages: Vec<String> = unique_sorted(
+        ordered
+            .iter()
+            .flat_map(|name| all[name].recipe.packages.iter().cloned())
+            .chain(profile_packages.iter().cloned()),
+    );
+
+    let pm = pkg::detect_for_plan(&env, &declared_packages)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
+    let plan = build_plan_with_packages(
+        &selected,
+        root,
+        &default_target,
+        &all,
+        &env,
+        &profile_packages,
+        pm.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    print_plan(&plan);
     if dry_run {
-        print_plan(&plan);
         return Ok(());
     }
 
-    print_plan(&plan);
     // Mark reversibility up front based on recipe hooks (shell => not reversible).
-    // Include dependencies that may appear in the plan.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for action in &plan {
         let name = match action {
             Action::RunPreHook { recipe, .. }
@@ -103,6 +133,7 @@ fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bo
             | Action::Copy { recipe, .. }
             | Action::Skip { recipe, .. }
             | Action::Conflict { recipe, .. } => recipe,
+            Action::InstallPackages { .. } | Action::VerifyBins { .. } => continue,
         };
         if seen.insert(name.clone())
             && let Some(entry) = all.get(name)
@@ -116,8 +147,22 @@ fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bo
     }
     let backup_root = default_backup_root(&env)?;
     let resolver = InteractiveResolver;
-    execute_plan(&plan, &mut state, &backup_root, &resolver)
+    execute_plan_with_packages(&plan, &mut state, &backup_root, &resolver, pm.as_deref(), &env)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    for name in &ordered {
+        state.set_recipe_packages(name, &all[name].recipe.packages);
+    }
+    state.set_profile_packages(&profile_packages);
+    let installed_by_cfgr: HashSet<String> = plan
+        .iter()
+        .find_map(|a| match a {
+            Action::InstallPackages { packages, .. } => Some(packages.iter().cloned().collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    state.sync_managed_packages(&installed_by_cfgr);
+
     save_state_atomic(&state_path, &state)
         .with_context(|| format!("failed to save state to {}", state_path.display()))?;
     println!("Applied successfully.");
@@ -148,23 +193,58 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
+fn cmd_doctor(root: &Path) -> Result<()> {
+    let all = discover_recipes(root)
+        .with_context(|| format!("failed to discover recipes in {}", root.display()))?;
+    let profiles = load_profiles(root)
+        .with_context(|| format!("failed to load profiles in {}", root.display()))?;
+    let env = SystemEnv;
+    let state_path = default_state_path(&env)?;
+    let state = load_state(&state_path)
+        .with_context(|| format!("failed to load state from {}", state_path.display()))?;
+
+    let declared: HashSet<String> = all
+        .values()
+        .flat_map(|entry| entry.recipe.packages.iter().cloned())
+        .chain(profiles.values().flat_map(|p| p.packages.iter().cloned()))
+        .chain(state.declared_packages())
+        .collect();
+
+    let pm = pkg::detect_package_manager(&env)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let explicit = pm
+        .list_explicit()
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let unaccounted = pkg::unaccounted_explicit(&explicit, &declared);
+
+    if unaccounted.is_empty() {
+        println!("No unaccounted explicit packages.");
+    } else {
+        for pkg in unaccounted {
+            println!("{pkg}");
+        }
+    }
+    Ok(())
+}
+
 fn resolve_selected_recipes(
     recipes: &[String],
     profile: Option<&str>,
-    config: &GlobalConfig,
+    profiles: &HashMap<String, Profile>,
     all: &HashMap<String, discovery::RecipeEntry>,
-    state: &state::State,
-) -> Result<Vec<String>> {
+    state: &State,
+) -> Result<(Vec<String>, Vec<String>)> {
     if let Some(profile_name) = profile {
         if !recipes.is_empty() {
             anyhow::bail!("use either explicit recipes or --profile, not both");
         }
-        return expand_profile(profile_name, &config.profiles, all)
-            .map_err(|e| anyhow::anyhow!(e.to_string()));
+        let expanded = expand_profile_full(profile_name, profiles, all)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        return Ok((expanded.recipes, expanded.packages));
     }
 
     if !recipes.is_empty() {
-        return Ok(recipes.to_vec());
+        return Ok((recipes.to_vec(), Vec::new()));
     }
 
     // Interactive selection when no args/profile.
@@ -206,35 +286,26 @@ fn resolve_selected_recipes(
             .to_string();
         selected.push(name);
     }
-    Ok(selected)
+    Ok((selected, Vec::new()))
 }
 
-fn load_global_config(root: &Path) -> Result<GlobalConfig> {
-    let path = root.join("cfgr.toml");
-    if !path.exists() {
-        return Ok(GlobalConfig::default());
-    }
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("failed to read config {}", path.display()))?;
-    let cfg: GlobalConfig = toml::from_str(&content)
-        .with_context(|| format!("failed to parse config {}", path.display()))?;
-    Ok(cfg)
-}
-
-fn resolve_default_target_dir(config: &GlobalConfig, env: &SystemEnv) -> Result<PathBuf> {
-    if let Some(raw) = &config.default_target_dir {
-        return expand_path(raw, env).context("failed to expand default_target_dir from cfgr.toml");
-    }
-    default_target_dir(env).context("failed to resolve default target dir")
-}
-
-fn cmd_remove(recipes: &[String], force: bool) -> Result<()> {
+fn cmd_remove(recipes: &[String], force: bool, purge_packages: bool) -> Result<()> {
     let env = SystemEnv;
     let state_path = default_state_path(&env)?;
     let mut state = load_state(&state_path)
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
-    remove_recipes(recipes, &mut state, force).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let pm = if purge_packages {
+        Some(
+            pkg::detect_package_manager(&env)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        )
+    } else {
+        pkg::detect_for_plan(&env, &[]).map_err(|e| anyhow::anyhow!(e.to_string()))?
+    };
+
+    remove_recipes_with_packages(recipes, &mut state, force, purge_packages, pm.as_deref())
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     save_state_atomic(&state_path, &state)
         .with_context(|| format!("failed to save state to {}", state_path.display()))?;
     println!("Removed successfully.");
@@ -259,6 +330,15 @@ fn print_plan(plan: &[Action]) {
     }
     for action in plan {
         match action {
+            Action::InstallPackages { manager, packages } => {
+                println!("[packages] install via {manager}: {}", packages.join(", "));
+            }
+            Action::VerifyBins { bins } => {
+                println!(
+                    "[WARN] verify binaries after package install (provided by missing packages): {}",
+                    bins.join(", ")
+                );
+            }
             Action::RunPreHook { recipe, hook } => {
                 println!("[{recipe}] prehook: {}", format_hook(hook));
             }
@@ -367,6 +447,13 @@ fn is_plain_single_component_target(target: &str) -> bool {
     true
 }
 
+fn unique_sorted(items: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = items.collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn print_recipe_details(recipe: &Recipe) {
     if !recipe.depends_on.is_empty() {
         println!("  depends_on: {}", recipe.depends_on.join(", "));
@@ -379,6 +466,9 @@ fn print_recipe_details(recipe: &Recipe) {
     }
     if !recipe.requires.paths.is_empty() {
         println!("  requires.paths: {}", recipe.requires.paths.join(", "));
+    }
+    if !recipe.packages.is_empty() {
+        println!("  packages: {}", recipe.packages.join(", "));
     }
     if !recipe.links.is_empty() {
         let mut links: Vec<_> = recipe.links.iter().collect();

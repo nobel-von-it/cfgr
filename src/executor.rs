@@ -1,7 +1,10 @@
+use crate::env::{EnvProvider, SystemEnv};
 use crate::hooks;
 use crate::model::LinkMode;
+use crate::pkg::{self, PackageManager};
 use crate::planner::{Action, ConflictKind, ResolvedHook};
-use crate::state::{InstalledEntry, InstalledRecipe, State};
+use crate::state::{InstalledEntry, State};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -90,18 +93,65 @@ pub enum ExecError {
     NotInstalled(String),
     #[error("Hook failed: {0}")]
     Hook(String),
+    #[error("Package manager error: {0}")]
+    PackageManager(String),
+    #[error("Required binary still not found in PATH after install: {0}")]
+    MissingBinary(String),
     #[error("Internal executor error: {0}")]
     Internal(String),
 }
 
+#[allow(dead_code)] // spec API; exercised by unit tests
 pub fn execute_plan(
     plan: &[Action],
     state: &mut State,
     backup_root: &Path,
     resolver: &dyn ConflictResolver,
 ) -> Result<(), ExecError> {
+    execute_plan_with_packages(plan, state, backup_root, resolver, None, &SystemEnv)
+}
+
+pub fn execute_plan_with_packages(
+    plan: &[Action],
+    state: &mut State,
+    backup_root: &Path,
+    resolver: &dyn ConflictResolver,
+    pm: Option<&dyn PackageManager>,
+    env: &dyn EnvProvider,
+) -> Result<(), ExecError> {
+    let snapshot = state.clone();
+    let result = execute_plan_inner(plan, state, backup_root, resolver, pm, env);
+    if result.is_err() {
+        *state = snapshot;
+    }
+    result
+}
+
+fn execute_plan_inner(
+    plan: &[Action],
+    state: &mut State,
+    backup_root: &Path,
+    resolver: &dyn ConflictResolver,
+    pm: Option<&dyn PackageManager>,
+    env: &dyn EnvProvider,
+) -> Result<(), ExecError> {
     for action in plan {
         match action {
+            Action::InstallPackages { packages, .. } => {
+                let pm = pm.ok_or_else(|| {
+                    ExecError::Internal("no package manager available to install packages".into())
+                })?;
+                pm.install(packages)
+                    .map_err(|e| ExecError::PackageManager(e.to_string()))?;
+                state.mark_packages_owned(packages);
+            }
+            Action::VerifyBins { bins } => {
+                for bin in bins {
+                    if !pkg::binary_in_path(bin, env) {
+                        return Err(ExecError::MissingBinary(bin.clone()));
+                    }
+                }
+            }
             Action::RunPreHook { recipe, hook } | Action::RunPostHook { recipe, hook } => {
                 ensure_recipe_state(state, recipe);
                 if matches!(hook, ResolvedHook::Shell { .. })
@@ -144,7 +194,48 @@ pub fn execute_plan(
     Ok(())
 }
 
+#[allow(dead_code)] // spec API; exercised by unit tests
 pub fn remove_recipes(names: &[String], state: &mut State, force: bool) -> Result<(), ExecError> {
+    remove_recipes_with_packages(names, state, force, false, None)
+}
+
+/// Removes recipes and optionally purges owned, unreferenced packages.
+/// Normal `remove` (`purge_packages = false`) never touches system packages.
+pub fn remove_recipes_with_packages(
+    names: &[String],
+    state: &mut State,
+    force: bool,
+    purge_packages: bool,
+    pm: Option<&dyn PackageManager>,
+) -> Result<(), ExecError> {
+    let snapshot = state.clone();
+    let result = remove_recipes_inner(names, state, force, purge_packages, pm);
+    if result.is_err() {
+        *state = snapshot;
+    }
+    result
+}
+
+fn remove_recipes_inner(
+    names: &[String],
+    state: &mut State,
+    force: bool,
+    purge_packages: bool,
+    pm: Option<&dyn PackageManager>,
+) -> Result<(), ExecError> {
+    // Validate everything up front to avoid partial removal.
+    for name in names {
+        let installed = state
+            .installed
+            .get(name)
+            .ok_or_else(|| ExecError::NotInstalled(name.clone()))?;
+        if !installed.reversible && !force {
+            return Err(ExecError::NotReversible(name.clone()));
+        }
+    }
+
+    let mut purge_candidates: Vec<String> = Vec::new();
+
     for name in names {
         let installed = state
             .installed
@@ -152,8 +243,21 @@ pub fn remove_recipes(names: &[String], state: &mut State, force: bool) -> Resul
             .cloned()
             .ok_or_else(|| ExecError::NotInstalled(name.clone()))?;
 
-        if !installed.reversible && !force {
-            return Err(ExecError::NotReversible(name.clone()));
+        state.installed.remove(name);
+
+        if purge_packages {
+            let refcounts = state.refcounts();
+            for pkg in &installed.packages {
+                let unreferenced = refcounts.get(pkg).copied().unwrap_or(0) == 0;
+                let owned = state
+                    .managed_packages
+                    .get(pkg)
+                    .map(|m| m.owned)
+                    .unwrap_or(false);
+                if unreferenced && owned && !purge_candidates.contains(pkg) {
+                    purge_candidates.push(pkg.clone());
+                }
+            }
         }
 
         for entry in installed.entries.iter().rev() {
@@ -164,8 +268,20 @@ pub fn remove_recipes(names: &[String], state: &mut State, force: bool) -> Resul
                 restore_backup(backup, &entry.dst)?;
             }
         }
-        state.installed.remove(name);
     }
+
+    if !purge_candidates.is_empty() {
+        let pm = pm.ok_or_else(|| {
+            ExecError::Internal("package manager required for --purge-packages".into())
+        })?;
+        pm.remove(&purge_candidates)
+            .map_err(|e| ExecError::PackageManager(e.to_string()))?;
+        for pkg in &purge_candidates {
+            state.managed_packages.remove(pkg);
+        }
+    }
+
+    state.sync_managed_packages(&HashSet::new());
     Ok(())
 }
 
@@ -173,20 +289,14 @@ fn ensure_recipe_state(state: &mut State, recipe: &str) {
     state
         .installed
         .entry(recipe.to_string())
-        .or_insert_with(|| InstalledRecipe {
-            reversible: true,
-            entries: Vec::new(),
-        });
+        .or_default();
 }
 
 pub fn mark_recipe_reversibility(state: &mut State, recipe: &str, reversible: bool) {
     let installed = state
         .installed
         .entry(recipe.to_string())
-        .or_insert_with(|| InstalledRecipe {
-            reversible: true,
-            entries: Vec::new(),
-        });
+        .or_default();
     installed.reversible = reversible;
 }
 
@@ -245,10 +355,7 @@ fn record_entry(
     let installed = state
         .installed
         .entry(recipe.to_string())
-        .or_insert_with(|| InstalledRecipe {
-            reversible: true,
-            entries: Vec::new(),
-        });
+        .or_default();
 
     if let Some(existing) = installed.entries.iter_mut().find(|e| e.dst == dst) {
         existing.src = src.to_path_buf();
@@ -506,6 +613,7 @@ fn conflict_dst(action: &Action) -> PathBuf {
 mod tests {
     use super::*;
     use crate::planner::Action;
+    use crate::state::InstalledRecipe;
 
     struct FixedResolver(ConflictResolution);
     impl ConflictResolver for FixedResolver {
@@ -718,7 +826,7 @@ mod tests {
             "r".to_string(),
             InstalledRecipe {
                 reversible: false,
-                entries: vec![],
+                ..Default::default()
             },
         );
         let err = remove_recipes(&["r".to_string()], &mut state, false).unwrap_err();
@@ -749,10 +857,115 @@ mod tests {
                     mode: LinkMode::Symlink,
                     backup: None,
                 }],
+                ..Default::default()
             },
         );
         remove_recipes(&["r".to_string()], &mut state, true).unwrap();
         assert!(!path_exists_no_follow(&dst));
         assert!(!state.installed.contains_key("r"));
+    }
+
+    #[test]
+    fn t59_verify_bins_fails_before_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("empty-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let env = crate::pkg::testing::path_env(&bin);
+        let hook_dir = tmp.path().join("should-not-exist");
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let mut state = State::default();
+
+        let plan = vec![
+            Action::InstallPackages {
+                manager: "mock".to_string(),
+                packages: vec!["neovim".to_string()],
+            },
+            Action::VerifyBins {
+                bins: vec!["still_missing_bin".to_string()],
+            },
+            Action::RunPreHook {
+                recipe: "r".to_string(),
+                hook: ResolvedHook::EnsureDir {
+                    path: hook_dir.clone(),
+                },
+            },
+        ];
+        let err = execute_plan_with_packages(
+            &plan,
+            &mut state,
+            &tmp.path().join("backup"),
+            &FixedResolver(ConflictResolution::Abort),
+            Some(&pm),
+            &env,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::MissingBinary(bin) if bin == "still_missing_bin"));
+        assert_eq!(pm.install_calls.borrow().len(), 1);
+        assert!(!hook_dir.exists());
+        assert!(state.installed.is_empty());
+    }
+
+    #[test]
+    fn t61_purge_packages_respects_refcount_and_ownership() {
+        let mut state = State::default();
+        state.set_recipe_packages("minvim", &["neovim".to_string()]);
+        state.set_recipe_packages("litex", &["neovim".to_string()]);
+        state.sync_managed_packages(&["neovim".to_string()].into_iter().collect());
+        let pm = crate::pkg::testing::MockPackageManager::default();
+
+        // Normal remove never touches packages.
+        remove_recipes(&["minvim".to_string()], &mut state, false).unwrap();
+        assert!(pm.remove_calls.borrow().is_empty());
+        assert_eq!(state.managed_packages["neovim"].refcount, 1);
+
+        // Restore minvim to test refcount decrement with explicit purge.
+        state.set_recipe_packages("minvim", &["neovim".to_string()]);
+        state.sync_managed_packages(&HashSet::new());
+        assert_eq!(state.managed_packages["neovim"].refcount, 2);
+
+        remove_recipes_with_packages(
+            &["minvim".to_string()],
+            &mut state,
+            false,
+            true,
+            Some(&pm),
+        )
+        .unwrap();
+        assert!(pm.remove_calls.borrow().is_empty());
+        assert_eq!(state.managed_packages["neovim"].refcount, 1);
+
+        remove_recipes_with_packages(
+            &["litex".to_string()],
+            &mut state,
+            false,
+            true,
+            Some(&pm),
+        )
+        .unwrap();
+        assert_eq!(
+            *pm.remove_calls.borrow(),
+            vec![vec!["neovim".to_string()]]
+        );
+        assert!(!state.managed_packages.contains_key("neovim"));
+    }
+
+    #[test]
+    fn t60_preinstalled_package_is_ignored_by_purge() {
+        let mut state = State::default();
+        state.set_recipe_packages("niri", &["niri".to_string()]);
+        // Not installed by cfgr => owned = false.
+        state.sync_managed_packages(&HashSet::new());
+        let pm = crate::pkg::testing::MockPackageManager::default();
+
+        remove_recipes_with_packages(
+            &["niri".to_string()],
+            &mut state,
+            false,
+            true,
+            Some(&pm),
+        )
+        .unwrap();
+        assert!(pm.remove_calls.borrow().is_empty());
+        assert!(!state.managed_packages.contains_key("niri"));
     }
 }

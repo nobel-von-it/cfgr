@@ -1,4 +1,4 @@
-use crate::model::Recipe;
+use crate::model::{Profile, Recipe};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,18 @@ pub enum DiscoveryError {
     },
     #[error("Failed to parse recipe file {path}: {source}")]
     ParseRecipe {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("Failed to read profile file {path}: {source}")]
+    ReadProfile {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Failed to parse profile file {path}: {source}")]
+    ParseProfile {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
@@ -91,6 +103,42 @@ pub fn discover_recipes(root: &Path) -> Result<HashMap<String, RecipeEntry>, Dis
     Ok(out)
 }
 
+/// Loads `profiles/<name>.toml` from `root/profiles/`.
+/// A missing `profiles/` directory yields an empty map.
+pub fn load_profiles(root: &Path) -> Result<HashMap<String, Profile>, DiscoveryError> {
+    let dir = root.join("profiles");
+    if !dir.exists() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::new();
+    for entry in fs::read_dir(&dir).map_err(|source| DiscoveryError::ReadDir {
+        path: dir.clone(),
+        source,
+    })? {
+        let entry = entry.map_err(|source| DiscoveryError::ReadDir {
+            path: dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let content = fs::read_to_string(&path).map_err(|source| DiscoveryError::ReadProfile {
+            path: path.clone(),
+            source,
+        })?;
+        let profile: Profile =
+            toml::from_str(&content).map_err(|source| DiscoveryError::ParseProfile {
+                path: path.clone(),
+                source,
+            })?;
+        if let Some(name) = path.file_stem().and_then(|n| n.to_str()) {
+            out.insert(name.to_string(), profile);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +185,71 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found.contains_key("a"));
         assert!(!found.contains_key("sub"));
+    }
+
+    #[test]
+    fn t49_profile_files_merge_recipes_and_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        fs::create_dir(root.join("fish")).unwrap();
+        fs::write(root.join("fish/.recipe.toml"), "").unwrap();
+        fs::create_dir(root.join("niri")).unwrap();
+        fs::write(root.join("niri/.recipe.toml"), "").unwrap();
+        fs::write(
+            root.join("profiles/base.toml"),
+            "recipes = [\"fish\"]\npackages = [\"fish\", \"neovim\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("profiles/desktop.toml"),
+            "extends = [\"base\"]\nrecipes = [\"niri\", \"fish\"]\npackages = [\"neovim\", \"niri\"]\n",
+        )
+        .unwrap();
+
+        let all = discover_recipes(root).unwrap();
+        let profiles = load_profiles(root).unwrap();
+        let expanded = crate::planner::expand_profile_full("desktop", &profiles, &all).unwrap();
+        assert_eq!(expanded.recipes, vec!["fish", "niri"]);
+        assert_eq!(expanded.packages, vec!["fish", "neovim", "niri"]);
+    }
+
+    #[test]
+    fn t50_profile_extends_cycle_fails_on_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        fs::write(root.join("profiles/a.toml"), "extends = [\"b\"]\n").unwrap();
+        fs::write(root.join("profiles/b.toml"), "extends = [\"a\"]\n").unwrap();
+
+        let profiles = load_profiles(root).unwrap();
+        let all = discover_recipes(root).unwrap();
+        let err = crate::planner::expand_profile_full("a", &profiles, &all).unwrap_err();
+        match err {
+            crate::planner::PlanError::CyclicProfile(chain) => {
+                assert!(chain.contains("a"));
+                assert!(chain.contains("b"));
+            }
+            other => panic!("expected CyclicProfile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn t51_missing_profile_fails_on_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        fs::write(root.join("profiles/a.toml"), "extends = [\"ghost\"]\n").unwrap();
+
+        let profiles = load_profiles(root).unwrap();
+        let all = discover_recipes(root).unwrap();
+        assert_eq!(
+            crate::planner::expand_profile_full("a", &profiles, &all).unwrap_err(),
+            crate::planner::PlanError::MissingProfile("ghost".to_string())
+        );
+        assert_eq!(
+            crate::planner::expand_profile_full("unknown", &profiles, &all).unwrap_err(),
+            crate::planner::PlanError::MissingProfile("unknown".to_string())
+        );
     }
 }

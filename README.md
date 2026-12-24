@@ -8,7 +8,9 @@ Declarative dotfiles manager for Linux.
 
 ```text
 dotfiles/
-  cfgr.toml
+  profiles/
+    base.toml
+    desktop.toml
   niri/
     .recipe.toml
     config.kdl
@@ -36,6 +38,7 @@ Example with common fields:
 target = "nvim"
 
 depends_on = ["fonts"]
+packages = ["neovim"]
 
 [requires]
 binaries = ["nvim", "git"]
@@ -78,20 +81,32 @@ Supported hooks:
 - `systemd_enable`: `unit`, `user` (default: `true`)
 - `shell`: `cmd`, optional `cwd`
 
-## Global config (`cfgr.toml`)
+## Profiles (`profiles/<name>.toml`)
 
-`cfgr.toml` is optional and is read from the root directory.
+Profiles live in `profiles/`; each `<name>.toml` defines `extends`, `recipes`, and `packages`.
 
 ```toml
-# Optional. Default: $XDG_CONFIG_HOME
-default_target_dir = "$XDG_CONFIG_HOME"
-
-[profiles]
-base = ["zsh", "git"]
-desktop = ["base", "niri", "waybar"]
+# profiles/base.toml
+recipes = ["zsh", "git"]
+packages = ["git", "zsh"]
 ```
 
-Profiles can include recipes and other profiles.
+```toml
+# profiles/desktop.toml
+extends = ["base"]
+recipes = ["niri", "waybar"]
+packages = ["niri", "waybar"]
+```
+
+`extends` is expanded with cycle detection. Missing profiles or recipes fail on `Plan`.
+
+## Packages
+
+Packages declared in recipes and in the active profile are collected into one deduplicated list. Missing packages are installed as a single batched action at the start of `execute`, using `paru`, `yay`, or `pacman` (auto-detected in that order), or the manager set in `CFGR_PKG_MANAGER`.
+
+Run `cfgr` as a normal user; the package manager handles privilege escalation with inherited stdin/stdout/stderr. Never run `sudo cfgr`.
+
+`state.toml` tracks `owned = true` only for packages installed by `cfgr` and keeps a reference count per package.
 
 ## Commands
 
@@ -114,9 +129,15 @@ cfgr --root ./dotfiles apply
 # Show status of installed entries
 cfgr status
 
-# Remove installed recipes
+# Show explicitly installed system packages not declared in profiles/recipes
+cfgr doctor
+
+# Remove installed recipes (system packages are never removed)
 cfgr remove niri
 cfgr remove niri --force
+
+# Also remove cfgr-owned packages with zero references
+cfgr remove niri --purge-packages
 ```
 
 ## Notes
@@ -126,3 +147,4 @@ cfgr remove niri --force
 - `apply` is plan-based. Use `--dry-run` to inspect actions before execution.
 - Destination conflicts require interactive resolution (TTY required).
 - Recipes with `shell` hooks are marked non-reversible. `remove` requires `--force` for them.
+- `--purge-packages` removes a package only when its reference count in `state.toml` is zero and `owned = true`.

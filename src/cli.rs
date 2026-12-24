@@ -22,7 +22,7 @@ pub enum Command {
         #[arg(value_name = "RECIPE")]
         recipes: Vec<String>,
 
-        /// Profile name from cfgr.toml
+        /// Profile name from profiles/<name>.toml
         #[arg(long)]
         profile: Option<String>,
 
@@ -41,5 +41,11 @@ pub enum Command {
         /// Force removal of non-reversible recipes (shell hooks were used)
         #[arg(long)]
         force: bool,
+
+        /// Also remove cfgr-owned packages no longer referenced by any recipe/profile
+        #[arg(long)]
+        purge_packages: bool,
     },
+    /// Report explicitly installed system packages not declared in profiles/recipes
+    Doctor,
 }
