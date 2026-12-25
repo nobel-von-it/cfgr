@@ -204,3 +204,25 @@
 - **T88:** `cfgr tree` отображает провайдера для несистемных пакетов: `pkg:herdr (cargo)` и `pkg:mytool (git)`.
 - **T89:** `cfgr doctor` не включает `cargo`/`git`-пакеты в сравнение с `pacman -Qqe`; `cfgr remove --purge-packages` не передает их системному пакетному менеджеру.
 
+
+
+---
+
+## Тесты v1.4.1 (Спринт 10.1): `PackageSpec.setup`, порядок выполнения и pre-flight
+
+### Парсинг и порядок (`model.rs`, `planner.rs`)
+- **T90:** Массив `packages` со всеми четырьмя формами (`"ripgrep"`, `{ name = "rustup", setup = ["..."] }`, `cargo`, `git`) корректно парсится без конфликтов в `#[serde(untagged)]`.
+- **T91:** Строгий порядок фаз в `Vec<Action>`: `InstallSystemPackages` -> `RunPackageSetup` -> `InstallCargo` / `InstallGit` -> `Symlink` / `RunHook`.
+- **T92:** Сохранение топологического порядка: при `work` -> `extends = ["rust"]` действия `RunPackageSetup` из `rust` всегда идут строго раньше `RunPackageSetup` из `work`, а команды внутри `setup = [c1, c2]` сохраняют исходный порядок (проверять на нескольких прогонах).
+- **T93:** Если системный пакет уже установлен (`filter_installed()` вернул его), но в `state.toml` нет `setup_done = true`, `Action::RunPackageSetup` всё равно добавляется в план; после успешного выполнения и записи `setup_done = true` повторный `Plan` его пропускает.
+
+### Pre-flight проверки провайдеров
+- **T94:** В плане есть `InstallCargo`, `cargo --version` падает, в плане нет ни `rust`, ни `rustup` → ошибка на фазе `Plan`.
+- **T95:** В плане есть `InstallCargo`, `cargo --version` падает, в плане указан голый `"rustup"` (без `setup`) → ошибка на фазе `Plan`.
+- **T96:** В плане есть `InstallCargo`, `cargo --version` падает, в плане есть `{ name = "rustup", setup = ["rustup default stable"] }` (или `"rust"`) → `Plan` проходит успешно.
+- **T97:** В плане есть `InstallGit`, `git` отсутствует в `$PATH` и не входит в `InstallSystemPackages` → ошибка на фазе `Plan`; при наличии `"git"` в `InstallSystemPackages` → `Plan` проходит.
+
+### Исключения и дерево
+- **T98:** `-x pkg:rustup` удаляет из плана и `rustup`, и его `RunPackageSetup`; если при этом в плане остался `InstallCargo` при нерабочем локальном `cargo`, срабатывает ошибка pre-flight на фазе `Plan`.
+- **T99:** `cfgr tree` отображает пакет с блоком `setup` как `pkg:rustup (+setup)`.
+

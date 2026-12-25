@@ -101,11 +101,22 @@ exclude_packages = ["firefox"]
 
 ## Packages
 
-Packages declared in recipes and in the active profile are collected into one deduplicated list. Missing packages are installed as a single batched action at the start of `execute`, using `paru`, `yay`, or `pacman` (auto-detected in that order), or the manager set in `CFGR_PKG_MANAGER`.
+Packages declared in recipes and in the active profile are collected into one deduplicated list. Entries can be plain system names or inline tables:
+
+```toml
+packages = [
+  "ripgrep",
+  { name = "rustup", setup = ["rustup default stable"] },
+  { name = "herdr", cargo = "https://github.com/example/herdr" },
+  { name = "mytool", git = "https://github.com/example/mytool", build = "make", bin = "mytool" },
+]
+```
+
+System packages are installed first in one batch using `paru`, `yay`, or `pacman` (auto-detected in that order), or the manager set in `CFGR_PKG_MANAGER`; `setup` commands then run once per package, followed by `cargo install --git` and git clone/build packages in deterministic order. Conflicting specs with the same `name` fail on `Plan`. Non-system packages are skipped when their target binary is already present.
 
 Run `cfgr` as a normal user; the package manager handles privilege escalation with inherited stdin/stdout/stderr. Never run `sudo cfgr`.
 
-`state.toml` tracks `owned = true` only for packages installed by `cfgr` and keeps a reference count per package.
+`state.toml` tracks `owned = true` only for packages installed by `cfgr`, their source (`system`, `cargo`, or `git`), `setup_done`, and a reference count per package. `cfgr doctor` compares only system packages, and `--purge-packages` skips cargo/git packages with a warning.
 
 ## Notation and exclusions
 

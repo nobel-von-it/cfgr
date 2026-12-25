@@ -46,10 +46,101 @@ pub enum LinkMode {
     Copy,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Hash)]
+#[serde(untagged)]
+pub enum PackageSpec {
+    /// Rust crate/binary installed via `cargo install --git <url>`.
+    Cargo {
+        name: String,
+        cargo: String,
+        #[serde(default)]
+        bin: Option<String>,
+    },
+    /// Arbitrary git repo cloned into cache and built via shell command.
+    Git {
+        name: String,
+        git: String,
+        build: String,
+        bin: String,
+    },
+    /// System package with optional post-install setup commands.
+    SystemDetailed {
+        name: String,
+        #[serde(default)]
+        setup: Vec<String>,
+    },
+    /// System package installed via paru/yay/pacman.
+    System(String),
+}
+
+impl PackageSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            PackageSpec::System(name) => name,
+            PackageSpec::Cargo { name, .. }
+            | PackageSpec::Git { name, .. }
+            | PackageSpec::SystemDetailed { name, .. } => name,
+        }
+    }
+
+    /// Binary name to probe for idempotency checks.
+    pub fn bin_name(&self) -> &str {
+        match self {
+            PackageSpec::System(name) => name,
+            PackageSpec::Cargo { name, bin, .. } => bin.as_deref().unwrap_or(name),
+            PackageSpec::Git { bin, .. } => bin,
+            PackageSpec::SystemDetailed { name, .. } => name,
+        }
+    }
+
+    pub fn provider_label(&self) -> Option<&'static str> {
+        match self {
+            PackageSpec::Cargo { .. } => Some("cargo"),
+            PackageSpec::Git { .. } => Some("git"),
+            PackageSpec::System(_) | PackageSpec::SystemDetailed { .. } => None,
+        }
+    }
+
+    pub fn setup_commands(&self) -> &[String] {
+        match self {
+            PackageSpec::SystemDetailed { setup, .. } => setup,
+            _ => &[],
+        }
+    }
+
+    pub fn has_setup(&self) -> bool {
+        !self.setup_commands().is_empty()
+    }
+
+    pub fn is_system(&self) -> bool {
+        matches!(
+            self,
+            PackageSpec::System(_) | PackageSpec::SystemDetailed { .. }
+        )
+    }
+
+    pub fn source(&self) -> PackageSource {
+        match self {
+            PackageSpec::System(_) | PackageSpec::SystemDetailed { .. } => PackageSource::System,
+            PackageSpec::Cargo { .. } => PackageSource::Cargo,
+            PackageSpec::Git { .. } => PackageSource::Git,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageSource {
+    #[default]
+    System,
+    Cargo,
+    Git,
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Deps {
-    pub packages: Vec<String>,
+    pub packages: Vec<PackageSpec>,
     pub recipes: Vec<String>,
     pub files: Vec<String>,
 }
@@ -59,7 +150,7 @@ pub struct Deps {
 pub struct Profile {
     pub extends: Vec<String>,
     pub recipes: Vec<String>,
-    pub packages: Vec<String>,
+    pub packages: Vec<PackageSpec>,
     pub exclude_recipes: Vec<String>,
     pub exclude_packages: Vec<String>,
 }
@@ -122,12 +213,92 @@ files = ["$XDG_CONFIG_HOME/fish/yy.fish"]
 "#,
         )
         .unwrap();
-        assert_eq!(recipe.deps.packages, vec!["neovim", "ripgrep"]);
+        assert_eq!(
+            recipe.deps.packages,
+            vec![
+                PackageSpec::System("neovim".to_string()),
+                PackageSpec::System("ripgrep".to_string())
+            ]
+        );
         assert_eq!(recipe.deps.recipes, vec!["fish"]);
         assert_eq!(recipe.deps.files, vec!["$XDG_CONFIG_HOME/fish/yy.fish"]);
 
         let empty: Recipe = toml::from_str("").unwrap();
         assert!(empty.deps.packages.is_empty());
+    }
+
+    #[test]
+    fn t82_mixed_package_specs_parse() {
+        let recipe: Recipe = toml::from_str(
+            r#"
+[deps]
+packages = [
+  "ripgrep",
+  { name = "herdr", cargo = "https://github.com/example/herdr" },
+  { name = "mytool", git = "https://github.com/example/mytool", build = "make", bin = "mytool" },
+]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            recipe.deps.packages,
+            vec![
+                PackageSpec::System("ripgrep".to_string()),
+                PackageSpec::Cargo {
+                    name: "herdr".to_string(),
+                    cargo: "https://github.com/example/herdr".to_string(),
+                    bin: None,
+                },
+                PackageSpec::Git {
+                    name: "mytool".to_string(),
+                    git: "https://github.com/example/mytool".to_string(),
+                    build: "make".to_string(),
+                    bin: "mytool".to_string(),
+                },
+            ]
+        );
+        assert_eq!(recipe.deps.packages[1].name(), "herdr");
+        assert_eq!(recipe.deps.packages[1].bin_name(), "herdr");
+        let with_bin = PackageSpec::Cargo {
+            name: "herdr".to_string(),
+            cargo: "https://github.com/example/herdr".to_string(),
+            bin: Some("herdr-bin".to_string()),
+        };
+        assert_eq!(with_bin.bin_name(), "herdr-bin");
+    }
+
+    #[test]
+    fn t90_all_four_package_spec_forms_parse() {
+        let recipe: Recipe = toml::from_str(
+            r#"
+[deps]
+packages = [
+  "ripgrep",
+  { name = "rustup", setup = ["rustup default stable"] },
+  { name = "herdr", cargo = "https://github.com/example/herdr", bin = "herdr-bin" },
+  { name = "mytool", git = "https://github.com/example/mytool", build = "make", bin = "mytool" },
+]
+"#,
+        )
+        .unwrap();
+        assert_eq!(recipe.deps.packages.len(), 4);
+        assert_eq!(
+            recipe.deps.packages[0],
+            PackageSpec::System("ripgrep".to_string())
+        );
+        assert_eq!(
+            recipe.deps.packages[1],
+            PackageSpec::SystemDetailed {
+                name: "rustup".to_string(),
+                setup: vec!["rustup default stable".to_string()],
+            }
+        );
+        assert_eq!(recipe.deps.packages[1].name(), "rustup");
+        assert!(recipe.deps.packages[1].is_system());
+        assert!(recipe.deps.packages[1].has_setup());
+        assert!(!recipe.deps.packages[0].has_setup());
+        assert!(matches!(recipe.deps.packages[2], PackageSpec::Cargo { .. }));
+        assert!(matches!(recipe.deps.packages[3], PackageSpec::Git { .. }));
     }
 
     #[test]

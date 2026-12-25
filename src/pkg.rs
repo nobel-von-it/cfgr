@@ -36,9 +36,7 @@ pub trait PackageManager {
     fn list_explicit(&self) -> Result<HashSet<String>, PkgError>;
 }
 
-pub fn detect_package_manager(
-    env: &dyn EnvProvider,
-) -> Result<Box<dyn PackageManager>, PkgError> {
+pub fn detect_package_manager(env: &dyn EnvProvider) -> Result<Box<dyn PackageManager>, PkgError> {
     if let Some(forced) = env.get("CFGR_PKG_MANAGER") {
         let forced = forced.trim().to_string();
         if forced.is_empty() {
@@ -258,18 +256,14 @@ pub fn detect_for_plan(
     Ok(None)
 }
 
-
 /// Returns sorted explicit packages that are not declared by any active profile/recipe.
-pub fn unaccounted_explicit(
-    explicit: &HashSet<String>,
-    declared: &HashSet<String>,
-) -> Vec<String> {
+pub fn unaccounted_explicit(explicit: &HashSet<String>, declared: &HashSet<String>) -> Vec<String> {
     let mut out: Vec<String> = explicit.difference(declared).cloned().collect();
     out.sort();
     out
 }
 
-fn binary_in_path(bin: &str, env: &dyn EnvProvider) -> bool {
+pub fn binary_in_path(bin: &str, env: &dyn EnvProvider) -> bool {
     if bin.contains('/') {
         return Path::new(bin).is_file();
     }
@@ -374,7 +368,10 @@ mod tests {
         let pm = detect_package_manager(&env).unwrap();
         assert_eq!(pm.name(), "pacman");
 
-        env.insert("CFGR_PKG_MANAGER".to_string(), "ghost-pkg-manager".to_string());
+        env.insert(
+            "CFGR_PKG_MANAGER".to_string(),
+            "ghost-pkg-manager".to_string(),
+        );
         assert!(matches!(
             detect_package_manager(&env),
             Err(PkgError::ManagerNotFound(name)) if name == "ghost-pkg-manager"
@@ -387,7 +384,10 @@ mod tests {
         ));
 
         testing::make_fake_executable(&bin_dir, "unknown-pkg-manager");
-        env.insert("CFGR_PKG_MANAGER".to_string(), "unknown-pkg-manager".to_string());
+        env.insert(
+            "CFGR_PKG_MANAGER".to_string(),
+            "unknown-pkg-manager".to_string(),
+        );
         assert!(matches!(
             detect_package_manager(&env),
             Err(PkgError::UnsupportedManager(_))
@@ -400,10 +400,7 @@ mod tests {
             .into_iter()
             .map(ToOwned::to_owned)
             .collect();
-        let declared: HashSet<String> = ["a", "c"]
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect();
+        let declared: HashSet<String> = ["a", "c"].into_iter().map(ToOwned::to_owned).collect();
         assert_eq!(unaccounted_explicit(&explicit, &declared), vec!["b", "dep"]);
     }
 }

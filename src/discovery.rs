@@ -211,7 +211,14 @@ mod tests {
         let profiles = load_profiles(root).unwrap();
         let expanded = crate::planner::expand_profile_full("desktop", &profiles, &all).unwrap();
         assert_eq!(expanded.recipes, vec!["fish", "niri"]);
-        assert_eq!(expanded.packages, vec!["fish", "neovim", "niri"]);
+        assert_eq!(
+            expanded.packages,
+            vec![
+                crate::model::PackageSpec::System("fish".to_string()),
+                crate::model::PackageSpec::System("neovim".to_string()),
+                crate::model::PackageSpec::System("niri".to_string()),
+            ]
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@ use executor::{
 };
 use model::{Profile, Recipe};
 use planner::{
-    Action, Exclusions, build_plan_with_exclusions, expand_profile_with_exclusions, resolve_order,
+    Action, Exclusions, build_plan_with_state, expand_profile_with_exclusions, resolve_order,
 };
 use state::{EntryStatus, State, check_status, load_state, save_state_atomic};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -68,8 +68,9 @@ fn main() -> Result<()> {
 
 fn cmd_init(root: &Path, profile: Option<&str>, force: bool) -> Result<()> {
     let path = match profile {
-        Some(name) => init::init_profile(root, name, force)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        Some(name) => {
+            init::init_profile(root, name, force).map_err(|e| anyhow::anyhow!(e.to_string()))?
+        }
         None => init::init_recipe(root, force).map_err(|e| anyhow::anyhow!(e.to_string()))?,
     };
     println!("Created {}", path.display());
@@ -132,12 +133,14 @@ fn cmd_apply(
     let profiles = load_profiles(root)
         .with_context(|| format!("failed to load profiles in {}", root.display()))?;
     let env = SystemEnv;
-    let default_target = default_target_dir(&env).context("failed to resolve default target dir")?;
+    let default_target =
+        default_target_dir(&env).context("failed to resolve default target dir")?;
     let state_path = default_state_path(&env)?;
     let mut state = load_state(&state_path)
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
-    let selection = resolve_selected_recipes(recipes, profile, &profiles, &all, &state, exclusions)?;
+    let selection =
+        resolve_selected_recipes(recipes, profile, &profiles, &all, &state, exclusions)?;
     let selected = &selection.recipes;
     let profile_packages = &selection.packages;
 
@@ -146,17 +149,28 @@ fn cmd_apply(
     }
 
     let ordered = resolve_order(selected, &all).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    let declared_packages: Vec<String> = unique_sorted(
+    let mut declared_specs: Vec<model::PackageSpec> = Vec::new();
+    let mut seen_specs: HashSet<String> = HashSet::new();
+    for spec in profile_packages.iter().chain(
         ordered
             .iter()
-            .flat_map(|name| all[name].recipe.deps.packages.iter().cloned())
-            .chain(profile_packages.iter().cloned()),
-    );
+            .flat_map(|name| all[name].recipe.deps.packages.iter()),
+    ) {
+        let pkg_name = spec.name().to_string();
+        if seen_specs.insert(pkg_name) {
+            declared_specs.push(spec.clone());
+        }
+    }
+    let system_pkg_names: Vec<String> = declared_specs
+        .iter()
+        .filter(|p| p.is_system())
+        .map(|p| p.name().to_string())
+        .collect();
 
-    let pm = pkg::detect_for_plan(&env, &declared_packages)
+    let pm = pkg::detect_for_plan(&env, &system_pkg_names)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-    let plan_result = build_plan_with_exclusions(
+    let plan_result = build_plan_with_state(
         selected,
         root,
         &default_target,
@@ -165,6 +179,7 @@ fn cmd_apply(
         profile_packages,
         pm.as_deref(),
         exclusions,
+        &state,
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let plan = &plan_result.actions;
@@ -186,9 +201,11 @@ fn cmd_apply(
     // Interactive confirmation with the final tree before mutating the filesystem.
     if !yes && std::io::stdin().is_terminal() {
         let tree = match profile {
-            Some(name) => build_profile_tree(name, &profiles, &all, exclusions)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?
-                .root,
+            Some(name) => {
+                build_profile_tree(name, &profiles, &all, exclusions)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?
+                    .root
+            }
             None => build_selection_tree(&ordered, &all, exclusions),
         };
         print!("{}", render_tree(&tree));
@@ -212,7 +229,10 @@ fn cmd_apply(
             | Action::Copy { recipe, .. }
             | Action::Skip { recipe, .. }
             | Action::Conflict { recipe, .. } => recipe,
-            Action::InstallPackages { .. } => continue,
+            Action::InstallSystemPackages { .. }
+            | Action::RunPackageSetup { .. }
+            | Action::InstallCargo { .. }
+            | Action::InstallGit { .. } => continue,
         };
         if seen.insert(name.clone())
             && let Some(entry) = all.get(name)
@@ -230,17 +250,45 @@ fn cmd_apply(
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     for name in &ordered {
-        state.set_recipe_packages(name, &all[name].recipe.deps.packages);
+        let names: Vec<String> = all[name]
+            .recipe
+            .deps
+            .packages
+            .iter()
+            .map(|p| p.name().to_string())
+            .collect();
+        state.set_recipe_packages(name, &names);
     }
-    state.set_profile_packages(profile_packages);
-    let installed_by_cfgr: HashSet<String> = plan
+    let profile_pkg_names: Vec<String> = profile_packages
         .iter()
-        .find_map(|a| match a {
-            Action::InstallPackages { packages, .. } => Some(packages.iter().cloned().collect()),
-            _ => None,
-        })
-        .unwrap_or_default();
-    state.sync_managed_packages(&installed_by_cfgr);
+        .map(|p| p.name().to_string())
+        .collect();
+    state.set_profile_packages(&profile_pkg_names);
+    let mut installed_by_cfgr: HashSet<String> = HashSet::new();
+    let mut sources: HashMap<String, model::PackageSource> = HashMap::new();
+    for spec in &declared_specs {
+        sources.insert(spec.name().to_string(), spec.source());
+    }
+    for action in plan {
+        match action {
+            Action::InstallSystemPackages { packages, .. } => {
+                for p in packages {
+                    installed_by_cfgr.insert(p.clone());
+                    sources.insert(p.clone(), model::PackageSource::System);
+                }
+            }
+            Action::InstallCargo { name, .. } => {
+                installed_by_cfgr.insert(name.clone());
+                sources.insert(name.clone(), model::PackageSource::Cargo);
+            }
+            Action::InstallGit { name, .. } => {
+                installed_by_cfgr.insert(name.clone());
+                sources.insert(name.clone(), model::PackageSource::Git);
+            }
+            _ => {}
+        }
+    }
+    state.sync_managed_packages(&installed_by_cfgr, &sources);
 
     save_state_atomic(&state_path, &state)
         .with_context(|| format!("failed to save state to {}", state_path.display()))?;
@@ -272,6 +320,29 @@ fn cmd_status() -> Result<()> {
     Ok(())
 }
 
+fn declared_system_packages(
+    all: &HashMap<String, discovery::RecipeEntry>,
+    profiles: &HashMap<String, Profile>,
+    state: &State,
+) -> HashSet<String> {
+    let mut declared: HashSet<String> = all
+        .values()
+        .flat_map(|entry| entry.recipe.deps.packages.iter())
+        .chain(profiles.values().flat_map(|p| p.packages.iter()))
+        .filter(|spec| spec.is_system())
+        .map(|spec| spec.name().to_string())
+        .collect();
+    for pkg in state.declared_packages() {
+        let source = state
+            .package_source(&pkg)
+            .unwrap_or(model::PackageSource::System);
+        if source == model::PackageSource::System {
+            declared.insert(pkg);
+        }
+    }
+    declared
+}
+
 fn cmd_doctor(root: &Path) -> Result<()> {
     let all = discover_recipes(root)
         .with_context(|| format!("failed to discover recipes in {}", root.display()))?;
@@ -282,15 +353,9 @@ fn cmd_doctor(root: &Path) -> Result<()> {
     let state = load_state(&state_path)
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
-    let declared: HashSet<String> = all
-        .values()
-        .flat_map(|entry| entry.recipe.deps.packages.iter().cloned())
-        .chain(profiles.values().flat_map(|p| p.packages.iter().cloned()))
-        .chain(state.declared_packages())
-        .collect();
+    let declared = declared_system_packages(&all, &profiles, &state);
 
-    let pm = pkg::detect_package_manager(&env)
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let pm = pkg::detect_package_manager(&env).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let explicit = pm
         .list_explicit()
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -308,7 +373,7 @@ fn cmd_doctor(root: &Path) -> Result<()> {
 
 struct SelectedRecipes {
     recipes: Vec<String>,
-    packages: Vec<String>,
+    packages: Vec<model::PackageSpec>,
     /// `Some` for profile mode, where exclusions were validated against raw profile contents.
     warnings: Option<Vec<String>>,
 }
@@ -402,10 +467,7 @@ fn cmd_remove(recipes: &[String], force: bool, purge_packages: bool) -> Result<(
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
     let pm = if purge_packages {
-        Some(
-            pkg::detect_package_manager(&env)
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-        )
+        Some(pkg::detect_package_manager(&env).map_err(|e| anyhow::anyhow!(e.to_string()))?)
     } else {
         pkg::detect_for_plan(&env, &[]).map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
@@ -436,15 +498,30 @@ fn print_plan(plan: &[Action]) {
     }
     for action in plan {
         match action {
-            Action::InstallPackages { manager, packages } => {
+            Action::InstallSystemPackages { manager, packages } => {
                 let names: Vec<String> = packages.iter().map(|p| format!("pkg:{p}")).collect();
                 println!("[packages] install via {manager}: {}", names.join(", "));
+            }
+            Action::RunPackageSetup { name, commands } => {
+                println!("[pkg:{name}] setup: {}", commands.join("; "));
+            }
+            Action::InstallCargo { name, url, .. } => {
+                println!("[packages] cargo install --git {url} (pkg:{name})");
+            }
+            Action::InstallGit {
+                name, url, build, ..
+            } => {
+                println!("[packages] git install pkg:{name} from {url} ({build})");
             }
             Action::RunPreHook { recipe, hook } => {
                 println!("[cfg:{recipe}] prehook: {}", format_hook(hook));
             }
             Action::Symlink { recipe, src, dst } => {
-                println!("[cfg:{recipe}] symlink {} -> {}", src.display(), dst.display());
+                println!(
+                    "[cfg:{recipe}] symlink {} -> {}",
+                    src.display(),
+                    dst.display()
+                );
             }
             Action::Copy { recipe, src, dst } => {
                 println!("[cfg:{recipe}] copy {} -> {}", src.display(), dst.display());
@@ -548,24 +625,41 @@ fn is_plain_single_component_target(target: &str) -> bool {
     true
 }
 
-fn unique_sorted(items: impl Iterator<Item = String>) -> Vec<String> {
-    let mut out: Vec<String> = items.collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
 fn print_recipe_details(recipe: &Recipe) {
     if !recipe.deps.packages.is_empty() {
-        let names: Vec<String> = recipe.deps.packages.iter().map(|p| format!("pkg:{p}")).collect();
+        let names: Vec<String> = recipe
+            .deps
+            .packages
+            .iter()
+            .map(|p| {
+                let mut label = format!("pkg:{}", p.name());
+                if let Some(provider) = p.provider_label() {
+                    label.push_str(&format!(" ({provider})"));
+                }
+                if p.has_setup() {
+                    label.push_str(" (+setup)");
+                }
+                label
+            })
+            .collect();
         println!("  deps.packages: {}", names.join(", "));
     }
     if !recipe.deps.recipes.is_empty() {
-        let names: Vec<String> = recipe.deps.recipes.iter().map(|r| format!("cfg:{r}")).collect();
+        let names: Vec<String> = recipe
+            .deps
+            .recipes
+            .iter()
+            .map(|r| format!("cfg:{r}"))
+            .collect();
         println!("  deps.recipes: {}", names.join(", "));
     }
     if !recipe.deps.files.is_empty() {
-        let names: Vec<String> = recipe.deps.files.iter().map(|f| format!("file:{f}")).collect();
+        let names: Vec<String> = recipe
+            .deps
+            .files
+            .iter()
+            .map(|f| format!("file:{f}"))
+            .collect();
         println!("  deps.files: {}", names.join(", "));
     }
     if !recipe.links.is_empty() {
@@ -578,5 +672,85 @@ fn print_recipe_details(recipe: &Recipe) {
             };
             println!("  link: {} -> {} ({mode})", src, spec.dst());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Deps, PackageSource, PackageSpec};
+    use crate::state::ManagedPackage;
+
+    #[test]
+    fn t89_doctor_excludes_cargo_and_git_packages() {
+        let mut all = HashMap::new();
+        all.insert(
+            "r".to_string(),
+            discovery::RecipeEntry {
+                name: "r".to_string(),
+                source_dir: PathBuf::from("/tmp/r"),
+                recipe: Recipe {
+                    deps: Deps {
+                        packages: vec![
+                            PackageSpec::System("ripgrep".to_string()),
+                            PackageSpec::Cargo {
+                                name: "herdr".to_string(),
+                                cargo: "https://example/herdr".to_string(),
+                                bin: None,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        );
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "work".to_string(),
+            Profile {
+                packages: vec![
+                    PackageSpec::SystemDetailed {
+                        name: "rustup".to_string(),
+                        setup: vec!["rustup default stable".to_string()],
+                    },
+                    PackageSpec::Git {
+                        name: "mytool".to_string(),
+                        git: "https://example/mytool".to_string(),
+                        build: "make".to_string(),
+                        bin: "mytool".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut state = State {
+            profile_packages: vec!["herdr".to_string(), "mytool".to_string()],
+            ..Default::default()
+        };
+        state.managed_packages.insert(
+            "herdr".to_string(),
+            ManagedPackage {
+                owned: true,
+                refcount: 1,
+                source: PackageSource::Cargo,
+                setup_done: false,
+            },
+        );
+        state.managed_packages.insert(
+            "mytool".to_string(),
+            ManagedPackage {
+                owned: true,
+                refcount: 1,
+                source: PackageSource::Git,
+                setup_done: false,
+            },
+        );
+
+        let declared = declared_system_packages(&all, &profiles, &state);
+        assert!(declared.contains("ripgrep"));
+        assert!(declared.contains("rustup"));
+        assert!(!declared.contains("herdr"));
+        assert!(!declared.contains("mytool"));
     }
 }

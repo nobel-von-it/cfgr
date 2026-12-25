@@ -1,5 +1,5 @@
 use crate::discovery::RecipeEntry;
-use crate::model::Profile;
+use crate::model::{PackageSpec, Profile};
 use crate::planner::{Exclusions, PlanError, expand_profile_with_exclusions};
 use std::collections::{HashMap, HashSet};
 
@@ -65,12 +65,8 @@ pub fn build_profile_tree(
     all_recipes: &HashMap<String, RecipeEntry>,
     cli_exclusions: &Exclusions,
 ) -> Result<ProfileTree, PlanError> {
-    let expanded = expand_profile_with_exclusions(
-        profile_name,
-        profiles,
-        all_recipes,
-        cli_exclusions,
-    )?;
+    let expanded =
+        expand_profile_with_exclusions(profile_name, profiles, all_recipes, cli_exclusions)?;
 
     let excluded_recipes: HashSet<String> = expanded
         .excluded_recipes
@@ -131,12 +127,13 @@ pub fn build_selection_tree(
         }
         if let Some(entry) = all_recipes.get(name) {
             for pkg in &entry.recipe.deps.packages {
-                if seen_packages.insert(pkg.clone()) {
+                let pkg_name = pkg.name().to_string();
+                if seen_packages.insert(pkg_name.clone()) {
                     packages.children.push(TreeNode {
-                        name: pkg.clone(),
+                        name: pkg_label(pkg),
                         kind: NodeKind::Package,
                         repeated: false,
-                        excluded: cli_exclusions.packages.contains(pkg),
+                        excluded: cli_exclusions.packages.contains(&pkg_name),
                         children: Vec::new(),
                     });
                 }
@@ -203,7 +200,11 @@ impl TreeContext<'_> {
             if !profile.packages.is_empty() {
                 let mut group = TreeNode::group("packages");
                 for pkg in &profile.packages {
-                    group.children.push(self.package_node(pkg));
+                    group.children.push(self.package_node(
+                        pkg.name(),
+                        pkg.provider_label(),
+                        pkg.has_setup(),
+                    ));
                 }
                 node.children.push(group);
             }
@@ -255,7 +256,11 @@ impl TreeContext<'_> {
             if !entry.recipe.deps.packages.is_empty() {
                 let mut group = TreeNode::group("packages");
                 for pkg in &entry.recipe.deps.packages {
-                    group.children.push(self.package_node(pkg));
+                    group.children.push(self.package_node(
+                        pkg.name(),
+                        pkg.provider_label(),
+                        pkg.has_setup(),
+                    ));
                 }
                 node.children.push(group);
             }
@@ -277,21 +282,39 @@ impl TreeContext<'_> {
         node
     }
 
-    fn package_node(&mut self, name: &str) -> TreeNode {
+    fn package_node(&mut self, name: &str, provider: Option<&str>, has_setup: bool) -> TreeNode {
         let excluded = self.excluded_packages.contains(name);
         let key = (NodeKind::Package, name.to_string());
         let repeated = !excluded && self.seen.contains(&key);
         if !excluded {
             self.seen.insert(key);
         }
+        let mut label = match provider {
+            Some(p) => format!("{name} ({p})"),
+            None => name.to_string(),
+        };
+        if has_setup {
+            label.push_str(" (+setup)");
+        }
         TreeNode {
-            name: name.to_string(),
+            name: label,
             kind: NodeKind::Package,
             repeated,
             excluded,
             children: Vec::new(),
         }
     }
+}
+
+fn pkg_label(spec: &PackageSpec) -> String {
+    let mut label = match spec.provider_label() {
+        Some(p) => format!("{} ({p})", spec.name()),
+        None => spec.name().to_string(),
+    };
+    if spec.has_setup() {
+        label.push_str(" (+setup)");
+    }
+    label
 }
 
 /// Renders a tree using box-drawing characters.
@@ -368,7 +391,10 @@ mod tests {
             "base".to_string(),
             Profile {
                 recipes: vec!["fish".to_string()],
-                packages: vec!["firefox".to_string(), "neovim".to_string()],
+                packages: vec![
+                    PackageSpec::System("firefox".to_string()),
+                    PackageSpec::System("neovim".to_string()),
+                ],
                 ..Default::default()
             },
         );
@@ -377,7 +403,10 @@ mod tests {
             Profile {
                 extends: vec!["base".to_string()],
                 recipes: vec!["niri".to_string(), "yazi".to_string()],
-                packages: vec!["yazi".to_string(), "git".to_string()],
+                packages: vec![
+                    PackageSpec::System("yazi".to_string()),
+                    PackageSpec::System("git".to_string()),
+                ],
                 ..Default::default()
             },
         );
@@ -524,6 +553,53 @@ mod tests {
             build_profile_tree("ghost", &profiles, &all, &Exclusions::default()).unwrap_err(),
             PlanError::MissingProfile("ghost".to_string())
         );
+    }
+
+    #[test]
+    fn t87_t88_t99_tree_package_providers_setup_and_exclusion() {
+        let all: HashMap<String, RecipeEntry> = HashMap::new();
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "rust".to_string(),
+            Profile {
+                packages: vec![
+                    PackageSpec::SystemDetailed {
+                        name: "rustup".to_string(),
+                        setup: vec!["rustup default stable".to_string()],
+                    },
+                    PackageSpec::Cargo {
+                        name: "herdr".to_string(),
+                        cargo: "https://example/herdr".to_string(),
+                        bin: None,
+                    },
+                    PackageSpec::Git {
+                        name: "mytool".to_string(),
+                        git: "https://example/mytool".to_string(),
+                        build: "make".to_string(),
+                        bin: "mytool".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let tree = build_profile_tree("rust", &profiles, &all, &Exclusions::default()).unwrap();
+        let rendered = render_tree(&tree.root);
+        assert!(rendered.contains("pkg:rustup (+setup)"));
+        assert!(rendered.contains("pkg:herdr (cargo)"));
+        assert!(rendered.contains("pkg:mytool (git)"));
+
+        let cli = Exclusions::from_cli(&["pkg:herdr".to_string()]);
+        let tree = build_profile_tree("rust", &profiles, &all, &cli).unwrap();
+        let rendered = render_tree(&tree.root);
+        assert!(rendered.contains("pkg:herdr (cargo) [excluded]"));
+        assert!(!rendered.contains("pkg:mytool (git) [excluded]"));
+
+        // Plain -x also matches by package name.
+        let cli = Exclusions::from_cli(&["mytool".to_string()]);
+        let tree = build_profile_tree("rust", &profiles, &all, &cli).unwrap();
+        let rendered = render_tree(&tree.root);
+        assert!(rendered.contains("pkg:mytool (git) [excluded]"));
+        assert!(!rendered.contains("pkg:herdr (cargo) [excluded]"));
     }
 
     #[test]

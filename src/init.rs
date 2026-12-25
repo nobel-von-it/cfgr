@@ -33,6 +33,10 @@ target = "$XDG_CONFIG_HOME/{dir_name}"
 
 # [deps]
 # packages = ["{dir_name}"]
+# # Alternative package specs also work in `packages = [...]`:
+# #   {{ name = "herdr", cargo = "https://github.com/example/herdr" }}
+# #   {{ name = "mytool", git = "https://github.com/example/mytool", build = "make", bin = "mytool" }}
+# #   {{ name = "rustup", setup = ["rustup default stable"] }}
 # recipes = ["fish"]
 # files = ["$XDG_CONFIG_HOME/{dir_name}/config.toml"]
 
@@ -58,6 +62,11 @@ pub fn profile_template(profile_name: &str) -> String {
 # recipes = ["niri", "fish"]
 
 # packages = ["firefox"]
+# # Mixed package sources:
+# #   "ripgrep"
+# #   {{ name = "herdr", cargo = "https://github.com/example/herdr" }}
+# #   {{ name = "mytool", git = "https://github.com/example/mytool", build = "make", bin = "mytool" }}
+# #   {{ name = "rustup", setup = ["rustup default stable"] }}
 
 # exclude_recipes = []
 # exclude_packages = []
@@ -80,12 +89,7 @@ pub fn init_recipe(root: &Path, force: bool) -> Result<PathBuf, InitError> {
 /// Creates `<root>/profiles/<name>.toml` unless it already exists and `force` is false.
 pub fn init_profile(root: &Path, name: &str, force: bool) -> Result<PathBuf, InitError> {
     let name = name.strip_suffix(".toml").unwrap_or(name);
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-    {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(InitError::InvalidProfileName(name.to_string()));
     }
     let dir = root.join("profiles");
@@ -147,14 +151,21 @@ mod tests {
         }
         assert!(!body.contains("depends_on"));
         assert!(!body.contains("[requires]"));
+        for snippet in ["cargo =", "git =", "setup ="] {
+            assert!(body.contains(snippet));
+        }
 
         // T76: uncommenting [deps] yields a valid recipe with populated deps.
-        let expanded = body.replace("# [deps]", "[deps]")
+        let expanded = body
+            .replace("# [deps]", "[deps]")
             .replace("# packages =", "packages =")
             .replace("# recipes =", "recipes =")
             .replace("# files =", "files =");
         let parsed: Recipe = toml::from_str(&expanded).unwrap();
-        assert_eq!(parsed.deps.packages, vec!["niri"]);
+        assert_eq!(
+            parsed.deps.packages,
+            vec![crate::model::PackageSpec::System("niri".to_string())]
+        );
         assert_eq!(parsed.deps.recipes, vec!["fish"]);
         assert_eq!(parsed.deps.files, vec!["$XDG_CONFIG_HOME/niri/config.toml"]);
     }
@@ -194,6 +205,9 @@ mod tests {
             "packages =",
             "exclude_recipes =",
             "exclude_packages =",
+            "cargo =",
+            "git =",
+            "setup =",
         ] {
             assert!(body.contains(snippet));
         }

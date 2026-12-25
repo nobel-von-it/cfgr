@@ -1,5 +1,5 @@
 use crate::hooks;
-use crate::model::LinkMode;
+use crate::model::{LinkMode, PackageSource};
 use crate::pkg::PackageManager;
 use crate::planner::{Action, ConflictKind, ResolvedHook};
 use crate::state::{InstalledEntry, State};
@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,12 @@ pub enum ExecError {
     Hook(String),
     #[error("Package manager error: {0}")]
     PackageManager(String),
+    #[error("Package setup failed for '{name}' at command '{command}': {status}")]
+    PackageSetup {
+        name: String,
+        command: String,
+        status: String,
+    },
     #[error("Internal executor error: {0}")]
     Internal(String),
 }
@@ -132,13 +139,115 @@ fn execute_plan_inner(
 ) -> Result<(), ExecError> {
     for action in plan {
         match action {
-            Action::InstallPackages { packages, .. } => {
+            Action::InstallSystemPackages { packages, .. } => {
                 let pm = pm.ok_or_else(|| {
                     ExecError::Internal("no package manager available to install packages".into())
                 })?;
                 pm.install(packages)
                     .map_err(|e| ExecError::PackageManager(e.to_string()))?;
-                state.mark_packages_owned(packages);
+                state.mark_packages_owned(packages, PackageSource::System);
+            }
+            Action::RunPackageSetup { name, commands } => {
+                for command in commands {
+                    let status = Command::new("sh")
+                        .arg("-lc")
+                        .arg(command)
+                        .stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .status()
+                        .map_err(|source| ExecError::Io {
+                            path: PathBuf::from(command),
+                            source,
+                        })?;
+                    if !status.success() {
+                        return Err(ExecError::PackageSetup {
+                            name: name.clone(),
+                            command: command.clone(),
+                            status: status.to_string(),
+                        });
+                    }
+                }
+                state.mark_setup_done(name);
+            }
+            Action::InstallCargo { name, url, .. } => {
+                let status = Command::new("cargo")
+                    .args(["install", "--git", url.as_str()])
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
+                    .map_err(|source| ExecError::Io {
+                        path: PathBuf::from("cargo"),
+                        source,
+                    })?;
+                if !status.success() {
+                    return Err(ExecError::PackageManager(format!(
+                        "cargo install --git {url} failed: {status}"
+                    )));
+                }
+                state.mark_packages_owned(std::slice::from_ref(name), PackageSource::Cargo);
+            }
+            Action::InstallGit {
+                name,
+                url,
+                build,
+                bin,
+                cache_dir,
+            } => {
+                if !cache_dir.exists() {
+                    if let Some(parent) = cache_dir.parent() {
+                        fs::create_dir_all(parent).map_err(|source| ExecError::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        })?;
+                    }
+                    let status = Command::new("git")
+                        .args(["clone", url.as_str()])
+                        .arg(cache_dir)
+                        .stdin(Stdio::inherit())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit())
+                        .status()
+                        .map_err(|source| ExecError::Io {
+                            path: PathBuf::from("git"),
+                            source,
+                        })?;
+                    if !status.success() {
+                        return Err(ExecError::PackageManager(format!(
+                            "git clone {url} failed: {status}"
+                        )));
+                    }
+                }
+                let status = Command::new("sh")
+                    .arg("-lc")
+                    .arg(build)
+                    .current_dir(cache_dir)
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
+                    .map_err(|source| ExecError::Io {
+                        path: cache_dir.clone(),
+                        source,
+                    })?;
+                if !status.success() {
+                    return Err(ExecError::PackageManager(format!(
+                        "build command failed for {name}: {status}"
+                    )));
+                }
+                let candidates = [
+                    cache_dir.join(bin),
+                    cache_dir.join("target/release").join(bin),
+                    cache_dir.join("target/debug").join(bin),
+                ];
+                if !candidates.iter().any(|p| p.is_file()) {
+                    return Err(ExecError::Internal(format!(
+                        "binary '{bin}' for package '{name}' was not produced in {}",
+                        cache_dir.display()
+                    )));
+                }
+                state.mark_packages_owned(std::slice::from_ref(name), PackageSource::Git);
             }
             Action::RunPreHook { recipe, hook } | Action::RunPostHook { recipe, hook } => {
                 ensure_recipe_state(state, recipe);
@@ -258,33 +367,48 @@ fn remove_recipes_inner(
         }
     }
 
-    if !purge_candidates.is_empty() {
+    let mut system_candidates: Vec<String> = Vec::new();
+    for pkg in &purge_candidates {
+        let source = state
+            .managed_packages
+            .get(pkg)
+            .map(|m| m.source)
+            .unwrap_or(PackageSource::System);
+        if source == PackageSource::System {
+            system_candidates.push(pkg.clone());
+        } else {
+            println!(
+                "[WARN] package '{pkg}' was installed via {}, not the system package manager; skipping purge",
+                match source {
+                    PackageSource::System => "system",
+                    PackageSource::Cargo => "cargo",
+                    PackageSource::Git => "git",
+                }
+            );
+            state.managed_packages.remove(pkg);
+        }
+    }
+    if !system_candidates.is_empty() {
         let pm = pm.ok_or_else(|| {
             ExecError::Internal("package manager required for --purge-packages".into())
         })?;
-        pm.remove(&purge_candidates)
+        pm.remove(&system_candidates)
             .map_err(|e| ExecError::PackageManager(e.to_string()))?;
-        for pkg in &purge_candidates {
+        for pkg in &system_candidates {
             state.managed_packages.remove(pkg);
         }
     }
 
-    state.sync_managed_packages(&HashSet::new());
+    state.sync_managed_packages(&HashSet::new(), &std::collections::HashMap::new());
     Ok(())
 }
 
 fn ensure_recipe_state(state: &mut State, recipe: &str) {
-    state
-        .installed
-        .entry(recipe.to_string())
-        .or_default();
+    state.installed.entry(recipe.to_string()).or_default();
 }
 
 pub fn mark_recipe_reversibility(state: &mut State, recipe: &str, reversible: bool) {
-    let installed = state
-        .installed
-        .entry(recipe.to_string())
-        .or_default();
+    let installed = state.installed.entry(recipe.to_string()).or_default();
     installed.reversible = reversible;
 }
 
@@ -340,10 +464,7 @@ fn record_entry(
     mode: LinkMode,
     backup: Option<PathBuf>,
 ) {
-    let installed = state
-        .installed
-        .entry(recipe.to_string())
-        .or_default();
+    let installed = state.installed.entry(recipe.to_string()).or_default();
 
     if let Some(existing) = installed.entries.iter_mut().find(|e| e.dst == dst) {
         existing.src = src.to_path_buf();
@@ -858,7 +979,10 @@ mod tests {
         let mut state = State::default();
         state.set_recipe_packages("minvim", &["neovim".to_string()]);
         state.set_recipe_packages("litex", &["neovim".to_string()]);
-        state.sync_managed_packages(&["neovim".to_string()].into_iter().collect());
+        state.sync_managed_packages(
+            &["neovim".to_string()].into_iter().collect(),
+            &std::collections::HashMap::new(),
+        );
         let pm = crate::pkg::testing::MockPackageManager::default();
 
         // Normal remove never touches packages.
@@ -868,32 +992,17 @@ mod tests {
 
         // Restore minvim to test refcount decrement with explicit purge.
         state.set_recipe_packages("minvim", &["neovim".to_string()]);
-        state.sync_managed_packages(&HashSet::new());
+        state.sync_managed_packages(&HashSet::new(), &std::collections::HashMap::new());
         assert_eq!(state.managed_packages["neovim"].refcount, 2);
 
-        remove_recipes_with_packages(
-            &["minvim".to_string()],
-            &mut state,
-            false,
-            true,
-            Some(&pm),
-        )
-        .unwrap();
+        remove_recipes_with_packages(&["minvim".to_string()], &mut state, false, true, Some(&pm))
+            .unwrap();
         assert!(pm.remove_calls.borrow().is_empty());
         assert_eq!(state.managed_packages["neovim"].refcount, 1);
 
-        remove_recipes_with_packages(
-            &["litex".to_string()],
-            &mut state,
-            false,
-            true,
-            Some(&pm),
-        )
-        .unwrap();
-        assert_eq!(
-            *pm.remove_calls.borrow(),
-            vec![vec!["neovim".to_string()]]
-        );
+        remove_recipes_with_packages(&["litex".to_string()], &mut state, false, true, Some(&pm))
+            .unwrap();
+        assert_eq!(*pm.remove_calls.borrow(), vec![vec!["neovim".to_string()]]);
         assert!(!state.managed_packages.contains_key("neovim"));
     }
 
@@ -902,18 +1011,70 @@ mod tests {
         let mut state = State::default();
         state.set_recipe_packages("niri", &["niri".to_string()]);
         // Not installed by cfgr => owned = false.
-        state.sync_managed_packages(&HashSet::new());
+        state.sync_managed_packages(&HashSet::new(), &std::collections::HashMap::new());
         let pm = crate::pkg::testing::MockPackageManager::default();
 
-        remove_recipes_with_packages(
-            &["niri".to_string()],
-            &mut state,
-            false,
-            true,
-            Some(&pm),
-        )
-        .unwrap();
+        remove_recipes_with_packages(&["niri".to_string()], &mut state, false, true, Some(&pm))
+            .unwrap();
         assert!(pm.remove_calls.borrow().is_empty());
         assert!(!state.managed_packages.contains_key("niri"));
+    }
+
+    #[test]
+    fn t89_purge_skips_cargo_and_git_packages() {
+        let mut state = State::default();
+        state.set_recipe_packages(
+            "r",
+            &[
+                "cargo-tool".to_string(),
+                "git-tool".to_string(),
+                "sys-tool".to_string(),
+            ],
+        );
+        let installed_by_cfgr: HashSet<String> = [
+            "cargo-tool".to_string(),
+            "git-tool".to_string(),
+            "sys-tool".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let mut sources = std::collections::HashMap::new();
+        sources.insert("cargo-tool".to_string(), PackageSource::Cargo);
+        sources.insert("git-tool".to_string(), PackageSource::Git);
+        sources.insert("sys-tool".to_string(), PackageSource::System);
+        state.sync_managed_packages(&installed_by_cfgr, &sources);
+        let pm = crate::pkg::testing::MockPackageManager::default();
+
+        remove_recipes_with_packages(&["r".to_string()], &mut state, false, true, Some(&pm))
+            .unwrap();
+        assert_eq!(
+            *pm.remove_calls.borrow(),
+            vec![vec!["sys-tool".to_string()]]
+        );
+        assert!(!state.managed_packages.contains_key("cargo-tool"));
+        assert!(!state.managed_packages.contains_key("git-tool"));
+        assert!(!state.managed_packages.contains_key("sys-tool"));
+    }
+
+    #[test]
+    fn setup_action_stops_on_first_failure_and_does_not_mark_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("second-ran");
+        let plan = vec![Action::RunPackageSetup {
+            name: "rustup".to_string(),
+            commands: vec!["exit 3".to_string(), format!("touch {}", marker.display())],
+        }];
+        let mut state = State::default();
+        let err = execute_plan_with_packages(
+            &plan,
+            &mut state,
+            &tmp.path().join("backups"),
+            &FixedResolver(ConflictResolution::Abort),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::PackageSetup { .. }));
+        assert!(!marker.exists());
+        assert!(!state.is_setup_done("rustup"));
     }
 }
