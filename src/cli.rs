@@ -14,6 +14,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Generate a self-documenting .recipe.toml or profiles/<name>.toml template
+    Init {
+        /// Generate a profile template instead of a recipe template
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Overwrite an existing template file
+        #[arg(long)]
+        force: bool,
+    },
     /// List discovered recipes
     List,
     /// Apply recipes (build plan, optionally dry-run)
@@ -29,6 +39,24 @@ pub enum Command {
         /// Print planned actions without changing the filesystem
         #[arg(long)]
         dry_run: bool,
+
+        /// Exclude a recipe or package by name (repeatable)
+        #[arg(short = 'x', long = "exclude", value_name = "NAME")]
+        exclude: Vec<String>,
+
+        /// Skip interactive tree confirmation before applying
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Print the extends -> recipes -> packages tree of a profile
+    Tree {
+        /// Profile name from profiles/<name>.toml
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+
+        /// Exclude a recipe or package by name (repeatable)
+        #[arg(short = 'x', long = "exclude", value_name = "NAME")]
+        exclude: Vec<String>,
     },
     /// Show installation status from state
     Status,

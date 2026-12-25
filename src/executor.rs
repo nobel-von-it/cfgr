@@ -1,7 +1,6 @@
-use crate::env::{EnvProvider, SystemEnv};
 use crate::hooks;
 use crate::model::LinkMode;
-use crate::pkg::{self, PackageManager};
+use crate::pkg::PackageManager;
 use crate::planner::{Action, ConflictKind, ResolvedHook};
 use crate::state::{InstalledEntry, State};
 use std::collections::HashSet;
@@ -95,8 +94,6 @@ pub enum ExecError {
     Hook(String),
     #[error("Package manager error: {0}")]
     PackageManager(String),
-    #[error("Required binary still not found in PATH after install: {0}")]
-    MissingBinary(String),
     #[error("Internal executor error: {0}")]
     Internal(String),
 }
@@ -108,7 +105,7 @@ pub fn execute_plan(
     backup_root: &Path,
     resolver: &dyn ConflictResolver,
 ) -> Result<(), ExecError> {
-    execute_plan_with_packages(plan, state, backup_root, resolver, None, &SystemEnv)
+    execute_plan_with_packages(plan, state, backup_root, resolver, None)
 }
 
 pub fn execute_plan_with_packages(
@@ -117,10 +114,9 @@ pub fn execute_plan_with_packages(
     backup_root: &Path,
     resolver: &dyn ConflictResolver,
     pm: Option<&dyn PackageManager>,
-    env: &dyn EnvProvider,
 ) -> Result<(), ExecError> {
     let snapshot = state.clone();
-    let result = execute_plan_inner(plan, state, backup_root, resolver, pm, env);
+    let result = execute_plan_inner(plan, state, backup_root, resolver, pm);
     if result.is_err() {
         *state = snapshot;
     }
@@ -133,7 +129,6 @@ fn execute_plan_inner(
     backup_root: &Path,
     resolver: &dyn ConflictResolver,
     pm: Option<&dyn PackageManager>,
-    env: &dyn EnvProvider,
 ) -> Result<(), ExecError> {
     for action in plan {
         match action {
@@ -144,13 +139,6 @@ fn execute_plan_inner(
                 pm.install(packages)
                     .map_err(|e| ExecError::PackageManager(e.to_string()))?;
                 state.mark_packages_owned(packages);
-            }
-            Action::VerifyBins { bins } => {
-                for bin in bins {
-                    if !pkg::binary_in_path(bin, env) {
-                        return Err(ExecError::MissingBinary(bin.clone()));
-                    }
-                }
             }
             Action::RunPreHook { recipe, hook } | Action::RunPostHook { recipe, hook } => {
                 ensure_recipe_state(state, recipe);
@@ -863,46 +851,6 @@ mod tests {
         remove_recipes(&["r".to_string()], &mut state, true).unwrap();
         assert!(!path_exists_no_follow(&dst));
         assert!(!state.installed.contains_key("r"));
-    }
-
-    #[test]
-    fn t59_verify_bins_fails_before_hooks() {
-        let tmp = tempfile::tempdir().unwrap();
-        let bin = tmp.path().join("empty-bin");
-        fs::create_dir_all(&bin).unwrap();
-        let env = crate::pkg::testing::path_env(&bin);
-        let hook_dir = tmp.path().join("should-not-exist");
-        let pm = crate::pkg::testing::MockPackageManager::default();
-        let mut state = State::default();
-
-        let plan = vec![
-            Action::InstallPackages {
-                manager: "mock".to_string(),
-                packages: vec!["neovim".to_string()],
-            },
-            Action::VerifyBins {
-                bins: vec!["still_missing_bin".to_string()],
-            },
-            Action::RunPreHook {
-                recipe: "r".to_string(),
-                hook: ResolvedHook::EnsureDir {
-                    path: hook_dir.clone(),
-                },
-            },
-        ];
-        let err = execute_plan_with_packages(
-            &plan,
-            &mut state,
-            &tmp.path().join("backup"),
-            &FixedResolver(ConflictResolution::Abort),
-            Some(&pm),
-            &env,
-        )
-        .unwrap_err();
-        assert!(matches!(err, ExecError::MissingBinary(bin) if bin == "still_missing_bin"));
-        assert_eq!(pm.install_calls.borrow().len(), 1);
-        assert!(!hook_dir.exists());
-        assert!(state.installed.is_empty());
     }
 
     #[test]

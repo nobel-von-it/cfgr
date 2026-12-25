@@ -261,7 +261,6 @@ fn run_shell(cmd: &str, cwd: &Path) -> Result<HookOutcome, HookError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Requires;
     use std::os::unix::fs::PermissionsExt;
 
     fn env(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
@@ -385,7 +384,6 @@ mod tests {
                 cmd: "echo hi".to_string(),
                 cwd: None,
             }],
-            requires: Requires::default(),
             ..Recipe::default()
         };
 

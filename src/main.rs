@@ -3,10 +3,12 @@ mod discovery;
 mod env;
 mod executor;
 mod hooks;
+mod init;
 mod model;
 mod pkg;
 mod planner;
 mod state;
+mod tree;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -19,12 +21,13 @@ use executor::{
 };
 use model::{Profile, Recipe};
 use planner::{
-    Action, build_plan_with_packages, expand_profile_full, resolve_order,
+    Action, Exclusions, build_plan_with_exclusions, expand_profile_with_exclusions, resolve_order,
 };
 use state::{EntryStatus, State, check_status, load_state, save_state_atomic};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use tree::{build_profile_tree, build_selection_tree, render_tree};
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -34,12 +37,25 @@ fn main() -> Result<()> {
     };
 
     match cli.command {
+        Command::Init { profile, force } => cmd_init(&root, profile.as_deref(), force),
         Command::List => cmd_list(&root),
         Command::Apply {
             recipes,
             profile,
             dry_run,
-        } => cmd_apply(&root, &recipes, profile.as_deref(), dry_run),
+            exclude,
+            yes,
+        } => cmd_apply(
+            &root,
+            &recipes,
+            profile.as_deref(),
+            dry_run,
+            &Exclusions::from_cli(&exclude),
+            yes,
+        ),
+        Command::Tree { profile, exclude } => {
+            cmd_tree(&root, &profile, &Exclusions::from_cli(&exclude))
+        }
         Command::Remove {
             recipes,
             force,
@@ -48,6 +64,30 @@ fn main() -> Result<()> {
         Command::Status => cmd_status(),
         Command::Doctor => cmd_doctor(&root),
     }
+}
+
+fn cmd_init(root: &Path, profile: Option<&str>, force: bool) -> Result<()> {
+    let path = match profile {
+        Some(name) => init::init_profile(root, name, force)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+        None => init::init_recipe(root, force).map_err(|e| anyhow::anyhow!(e.to_string()))?,
+    };
+    println!("Created {}", path.display());
+    Ok(())
+}
+
+fn cmd_tree(root: &Path, profile: &str, exclusions: &Exclusions) -> Result<()> {
+    let all = discover_recipes(root)
+        .with_context(|| format!("failed to discover recipes in {}", root.display()))?;
+    let profiles = load_profiles(root)
+        .with_context(|| format!("failed to load profiles in {}", root.display()))?;
+    let tree = build_profile_tree(profile, &profiles, &all, exclusions)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    print!("{}", render_tree(&tree.root));
+    for warning in &tree.warnings {
+        println!("{warning}");
+    }
+    Ok(())
 }
 
 fn cmd_list(root: &Path) -> Result<()> {
@@ -78,7 +118,15 @@ fn cmd_list(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cmd_apply(
+    root: &Path,
+    recipes: &[String],
+    profile: Option<&str>,
+    dry_run: bool,
+    exclusions: &Exclusions,
+    yes: bool,
+) -> Result<()> {
     let all = discover_recipes(root)
         .with_context(|| format!("failed to discover recipes in {}", root.display()))?;
     let profiles = load_profiles(root)
@@ -89,43 +137,74 @@ fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bo
     let mut state = load_state(&state_path)
         .with_context(|| format!("failed to load state from {}", state_path.display()))?;
 
-    let (selected, profile_packages) =
-        resolve_selected_recipes(recipes, profile, &profiles, &all, &state)?;
+    let selection = resolve_selected_recipes(recipes, profile, &profiles, &all, &state, exclusions)?;
+    let selected = &selection.recipes;
+    let profile_packages = &selection.packages;
 
     if selected.is_empty() && profile_packages.is_empty() {
         anyhow::bail!("no recipes selected");
     }
 
-    let ordered = resolve_order(&selected, &all).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let ordered = resolve_order(selected, &all).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let declared_packages: Vec<String> = unique_sorted(
         ordered
             .iter()
-            .flat_map(|name| all[name].recipe.packages.iter().cloned())
+            .flat_map(|name| all[name].recipe.deps.packages.iter().cloned())
             .chain(profile_packages.iter().cloned()),
     );
 
     let pm = pkg::detect_for_plan(&env, &declared_packages)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-    let plan = build_plan_with_packages(
-        &selected,
+    let plan_result = build_plan_with_exclusions(
+        selected,
         root,
         &default_target,
         &all,
         &env,
-        &profile_packages,
+        profile_packages,
         pm.as_deref(),
+        exclusions,
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let plan = &plan_result.actions;
 
-    print_plan(&plan);
+    // Profile expansion already validated exclusions against unfiltered profile entries;
+    // prefer those warnings over the plan's filtered view.
+    let warnings = match &selection.warnings {
+        Some(warnings) => warnings,
+        None => &plan_result.warnings,
+    };
+    for warning in warnings {
+        println!("{warning}");
+    }
+    print_plan(plan);
     if dry_run {
         return Ok(());
     }
 
+    // Interactive confirmation with the final tree before mutating the filesystem.
+    if !yes && std::io::stdin().is_terminal() {
+        let tree = match profile {
+            Some(name) => build_profile_tree(name, &profiles, &all, exclusions)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?
+                .root,
+            None => build_selection_tree(&ordered, &all, exclusions),
+        };
+        print!("{}", render_tree(&tree));
+        let confirmed = inquirers::widgets::Confirm::new("Apply this plan?")
+            .default_value(false)
+            .prompt()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if !confirmed {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
     // Mark reversibility up front based on recipe hooks (shell => not reversible).
     let mut seen = HashSet::new();
-    for action in &plan {
+    for action in plan {
         let name = match action {
             Action::RunPreHook { recipe, .. }
             | Action::RunPostHook { recipe, .. }
@@ -133,7 +212,7 @@ fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bo
             | Action::Copy { recipe, .. }
             | Action::Skip { recipe, .. }
             | Action::Conflict { recipe, .. } => recipe,
-            Action::InstallPackages { .. } | Action::VerifyBins { .. } => continue,
+            Action::InstallPackages { .. } => continue,
         };
         if seen.insert(name.clone())
             && let Some(entry) = all.get(name)
@@ -147,13 +226,13 @@ fn cmd_apply(root: &Path, recipes: &[String], profile: Option<&str>, dry_run: bo
     }
     let backup_root = default_backup_root(&env)?;
     let resolver = InteractiveResolver;
-    execute_plan_with_packages(&plan, &mut state, &backup_root, &resolver, pm.as_deref(), &env)
+    execute_plan_with_packages(plan, &mut state, &backup_root, &resolver, pm.as_deref())
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     for name in &ordered {
-        state.set_recipe_packages(name, &all[name].recipe.packages);
+        state.set_recipe_packages(name, &all[name].recipe.deps.packages);
     }
-    state.set_profile_packages(&profile_packages);
+    state.set_profile_packages(profile_packages);
     let installed_by_cfgr: HashSet<String> = plan
         .iter()
         .find_map(|a| match a {
@@ -205,7 +284,7 @@ fn cmd_doctor(root: &Path) -> Result<()> {
 
     let declared: HashSet<String> = all
         .values()
-        .flat_map(|entry| entry.recipe.packages.iter().cloned())
+        .flat_map(|entry| entry.recipe.deps.packages.iter().cloned())
         .chain(profiles.values().flat_map(|p| p.packages.iter().cloned()))
         .chain(state.declared_packages())
         .collect();
@@ -227,24 +306,45 @@ fn cmd_doctor(root: &Path) -> Result<()> {
     Ok(())
 }
 
+struct SelectedRecipes {
+    recipes: Vec<String>,
+    packages: Vec<String>,
+    /// `Some` for profile mode, where exclusions were validated against raw profile contents.
+    warnings: Option<Vec<String>>,
+}
+
 fn resolve_selected_recipes(
     recipes: &[String],
     profile: Option<&str>,
     profiles: &HashMap<String, Profile>,
     all: &HashMap<String, discovery::RecipeEntry>,
     state: &State,
-) -> Result<(Vec<String>, Vec<String>)> {
+    exclusions: &Exclusions,
+) -> Result<SelectedRecipes> {
     if let Some(profile_name) = profile {
         if !recipes.is_empty() {
             anyhow::bail!("use either explicit recipes or --profile, not both");
         }
-        let expanded = expand_profile_full(profile_name, profiles, all)
+        let expanded = expand_profile_with_exclusions(profile_name, profiles, all, exclusions)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        return Ok((expanded.recipes, expanded.packages));
+        return Ok(SelectedRecipes {
+            recipes: expanded.recipes,
+            packages: expanded.packages,
+            warnings: Some(expanded.warnings),
+        });
     }
 
     if !recipes.is_empty() {
-        return Ok((recipes.to_vec(), Vec::new()));
+        let filtered: Vec<String> = recipes
+            .iter()
+            .filter(|r| !exclusions.recipes.contains(*r))
+            .cloned()
+            .collect();
+        return Ok(SelectedRecipes {
+            recipes: filtered,
+            packages: Vec::new(),
+            warnings: None,
+        });
     }
 
     // Interactive selection when no args/profile.
@@ -284,9 +384,15 @@ fn resolve_selected_recipes(
             .strip_suffix(" [installed]")
             .unwrap_or(&label)
             .to_string();
-        selected.push(name);
+        if !exclusions.recipes.contains(&name) {
+            selected.push(name);
+        }
     }
-    Ok((selected, Vec::new()))
+    Ok(SelectedRecipes {
+        recipes: selected,
+        packages: Vec::new(),
+        warnings: None,
+    })
 }
 
 fn cmd_remove(recipes: &[String], force: bool, purge_packages: bool) -> Result<()> {
@@ -331,29 +437,24 @@ fn print_plan(plan: &[Action]) {
     for action in plan {
         match action {
             Action::InstallPackages { manager, packages } => {
-                println!("[packages] install via {manager}: {}", packages.join(", "));
-            }
-            Action::VerifyBins { bins } => {
-                println!(
-                    "[WARN] verify binaries after package install (provided by missing packages): {}",
-                    bins.join(", ")
-                );
+                let names: Vec<String> = packages.iter().map(|p| format!("pkg:{p}")).collect();
+                println!("[packages] install via {manager}: {}", names.join(", "));
             }
             Action::RunPreHook { recipe, hook } => {
-                println!("[{recipe}] prehook: {}", format_hook(hook));
+                println!("[cfg:{recipe}] prehook: {}", format_hook(hook));
             }
             Action::Symlink { recipe, src, dst } => {
-                println!("[{recipe}] symlink {} -> {}", src.display(), dst.display());
+                println!("[cfg:{recipe}] symlink {} -> {}", src.display(), dst.display());
             }
             Action::Copy { recipe, src, dst } => {
-                println!("[{recipe}] copy {} -> {}", src.display(), dst.display());
+                println!("[cfg:{recipe}] copy {} -> {}", src.display(), dst.display());
             }
             Action::Skip {
                 recipe,
                 dst,
                 reason,
             } => {
-                println!("[{recipe}] skip {} ({reason})", dst.display());
+                println!("[cfg:{recipe}] skip {} ({reason})", dst.display());
             }
             Action::Conflict {
                 recipe,
@@ -367,14 +468,14 @@ fn print_plan(plan: &[Action]) {
                     crate::model::LinkMode::Copy => "copy",
                 };
                 println!(
-                    "[{recipe}] conflict ({mode}) {} -> {} [{}]",
+                    "[cfg:{recipe}] conflict ({mode}) {} -> {} [{}]",
                     src.display(),
                     dst.display(),
                     format_conflict(kind)
                 );
             }
             Action::RunPostHook { recipe, hook } => {
-                println!("[{recipe}] posthook: {}", format_hook(hook));
+                println!("[cfg:{recipe}] posthook: {}", format_hook(hook));
             }
         }
     }
@@ -455,20 +556,17 @@ fn unique_sorted(items: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 fn print_recipe_details(recipe: &Recipe) {
-    if !recipe.depends_on.is_empty() {
-        println!("  depends_on: {}", recipe.depends_on.join(", "));
+    if !recipe.deps.packages.is_empty() {
+        let names: Vec<String> = recipe.deps.packages.iter().map(|p| format!("pkg:{p}")).collect();
+        println!("  deps.packages: {}", names.join(", "));
     }
-    if !recipe.requires.binaries.is_empty() {
-        println!(
-            "  requires.binaries: {}",
-            recipe.requires.binaries.join(", ")
-        );
+    if !recipe.deps.recipes.is_empty() {
+        let names: Vec<String> = recipe.deps.recipes.iter().map(|r| format!("cfg:{r}")).collect();
+        println!("  deps.recipes: {}", names.join(", "));
     }
-    if !recipe.requires.paths.is_empty() {
-        println!("  requires.paths: {}", recipe.requires.paths.join(", "));
-    }
-    if !recipe.packages.is_empty() {
-        println!("  packages: {}", recipe.packages.join(", "));
+    if !recipe.deps.files.is_empty() {
+        let names: Vec<String> = recipe.deps.files.iter().map(|f| format!("file:{f}")).collect();
+        println!("  deps.files: {}", names.join(", "));
     }
     if !recipe.links.is_empty() {
         let mut links: Vec<_> = recipe.links.iter().collect();

@@ -37,12 +37,10 @@ Example with common fields:
 # Absolute paths and paths using ~, $VAR, ${VAR} are also supported.
 target = "nvim"
 
-depends_on = ["fonts"]
-packages = ["neovim"]
-
-[requires]
-binaries = ["nvim", "git"]
-paths = ["$XDG_CONFIG_HOME"]
+[deps]
+packages = ["neovim", "git"]
+recipes = ["fonts"]
+files = ["$XDG_CONFIG_HOME"]
 
 [links]
 # Source is relative to the recipe directory.
@@ -83,7 +81,7 @@ Supported hooks:
 
 ## Profiles (`profiles/<name>.toml`)
 
-Profiles live in `profiles/`; each `<name>.toml` defines `extends`, `recipes`, and `packages`.
+Profiles live in `profiles/`; each `<name>.toml` defines `extends`, `recipes`, `packages`, and optional `exclude_recipes` / `exclude_packages`.
 
 ```toml
 # profiles/base.toml
@@ -96,9 +94,10 @@ packages = ["git", "zsh"]
 extends = ["base"]
 recipes = ["niri", "waybar"]
 packages = ["niri", "waybar"]
+exclude_packages = ["firefox"]
 ```
 
-`extends` is expanded with cycle detection. Missing profiles or recipes fail on `Plan`.
+`extends` is expanded with cycle detection. Missing profiles or recipes fail on `Plan`. Excluding a hard dependency declared in `[deps]` of an active recipe fails on `Plan`; unknown exclusion names emit `[WARN]`.
 
 ## Packages
 
@@ -108,11 +107,31 @@ Run `cfgr` as a normal user; the package manager handles privilege escalation wi
 
 `state.toml` tracks `owned = true` only for packages installed by `cfgr` and keeps a reference count per package.
 
+## Notation and exclusions
+
+`cfgr tree` and plan logs use typed prefixes: `@name` for profiles, `cfg:name` for recipes, `pkg:name` for packages, and `file:path` for `[deps].files` checks.
+
+`-x` / `--exclude` is repeatable on `apply` and `tree`:
+
+- `-x mako` excludes both `cfg:mako` and `pkg:mako`
+- `-x cfg:mako` excludes only the recipe
+- `-x pkg:mako` excludes only the package
+
 ## Commands
 
 ```bash
+# Generate a .recipe.toml template in the current config directory
+cd dotfiles/niri && cfgr init
+
+# Generate a profile template
+cfgr --root ./dotfiles init --profile desktop
+# (use --force to overwrite an existing template)
+
 # List discovered recipes
 cfgr --root ./dotfiles list
+
+# Show profile dependency tree (read-only)
+cfgr --root ./dotfiles tree desktop
 
 # Apply recipes
 cfgr --root ./dotfiles apply niri nvim
@@ -120,8 +139,10 @@ cfgr --root ./dotfiles apply niri nvim
 # Dry run (plan only)
 cfgr --root ./dotfiles apply niri --dry-run
 
-# Apply a profile
+# Apply a profile (tree is shown for confirmation unless --yes)
 cfgr --root ./dotfiles apply --profile desktop
+cfgr --root ./dotfiles apply --profile desktop --yes
+cfgr --root ./dotfiles apply --profile desktop -x pkg:firefox
 
 # Interactive recipe selection (TTY required)
 cfgr --root ./dotfiles apply

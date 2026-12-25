@@ -6,9 +6,7 @@ use std::collections::HashMap;
 pub struct Recipe {
     pub target: Option<String>,
     pub links: HashMap<String, LinkSpec>,
-    pub depends_on: Vec<String>,
-    pub requires: Requires,
-    pub packages: Vec<String>,
+    pub deps: Deps,
     pub prehook: Vec<Hook>,
     pub posthook: Vec<Hook>,
 }
@@ -50,9 +48,10 @@ pub enum LinkMode {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
-pub struct Requires {
-    pub binaries: Vec<String>,
-    pub paths: Vec<String>,
+pub struct Deps {
+    pub packages: Vec<String>,
+    pub recipes: Vec<String>,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
@@ -61,6 +60,8 @@ pub struct Profile {
     pub extends: Vec<String>,
     pub recipes: Vec<String>,
     pub packages: Vec<String>,
+    pub exclude_recipes: Vec<String>,
+    pub exclude_packages: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -103,12 +104,30 @@ mod tests {
         let recipe: Recipe = toml::from_str("").unwrap();
         assert_eq!(recipe.target, None);
         assert!(recipe.links.is_empty());
-        assert!(recipe.depends_on.is_empty());
-        assert!(recipe.requires.binaries.is_empty());
-        assert!(recipe.requires.paths.is_empty());
-        assert!(recipe.packages.is_empty());
+        assert!(recipe.deps.packages.is_empty());
+        assert!(recipe.deps.recipes.is_empty());
+        assert!(recipe.deps.files.is_empty());
         assert!(recipe.prehook.is_empty());
         assert!(recipe.posthook.is_empty());
+    }
+
+    #[test]
+    fn t74_deps_section_parses() {
+        let recipe: Recipe = toml::from_str(
+            r#"
+[deps]
+packages = ["neovim", "ripgrep"]
+recipes = ["fish"]
+files = ["$XDG_CONFIG_HOME/fish/yy.fish"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(recipe.deps.packages, vec!["neovim", "ripgrep"]);
+        assert_eq!(recipe.deps.recipes, vec!["fish"]);
+        assert_eq!(recipe.deps.files, vec!["$XDG_CONFIG_HOME/fish/yy.fish"]);
+
+        let empty: Recipe = toml::from_str("").unwrap();
+        assert!(empty.deps.packages.is_empty());
     }
 
     #[test]

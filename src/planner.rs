@@ -1,7 +1,7 @@
 use crate::discovery::RecipeEntry;
 use crate::env::{EnvError, EnvProvider, expand_path};
 use crate::model::{Hook, LinkMode, LinkSpec, Profile, Recipe};
-use crate::pkg::{BinCheck, PackageManager, binary_in_path};
+use crate::pkg::PackageManager;
 use crate::state::State;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,9 +26,6 @@ pub enum Action {
     InstallPackages {
         manager: String,
         packages: Vec<String>,
-    },
-    VerifyBins {
-        bins: Vec<String>,
     },
     RunPreHook {
         recipe: String,
@@ -65,7 +62,6 @@ pub enum Action {
 pub use crate::hooks::ResolvedHook;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[allow(dead_code)] // variants used in later sprints (profiles/hooks/exec)
 pub enum PlanError {
     #[error("Missing recipe: {0}")]
     MissingRecipe(String),
@@ -75,6 +71,8 @@ pub enum PlanError {
     CyclicDependency(String),
     #[error("Cyclic profile detected: {0}")]
     CyclicProfile(String),
+    #[error("Cannot exclude {name}: required by {required_by}")]
+    CannotExclude { name: String, required_by: String },
     #[error("Environment error: {0}")]
     Env(#[from] EnvError),
     #[error("Invalid path: {0}")]
@@ -83,13 +81,91 @@ pub enum PlanError {
     PackageManager(String),
 }
 
+/// Names to filter out of the plan. CLI `-x` excludes a name from both recipes
+/// and packages; profile `exclude_recipes` / `exclude_packages` are targeted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExcludeTarget {
+    Recipe,
+    Package,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exclusions {
+    pub recipes: HashSet<String>,
+    pub packages: HashSet<String>,
+    /// Original tokens (with `cfg:` / `pkg:` prefix when typed) for precise warnings.
+    tokens: Vec<String>,
+    /// Tokens that actually filtered an inherited profile entry.
+    matched: Vec<String>,
+}
+
+impl Exclusions {
+    /// Parses CLI `-x` values. `cfg:name` targets recipe only, `pkg:name` targets
+    /// package only, plain `name` targets both (legacy/universal behavior).
+    pub fn from_cli(names: &[String]) -> Self {
+        let mut out = Self::default();
+        for raw in names {
+            if let Some(name) = raw.strip_prefix("cfg:") {
+                out.recipes.insert(name.to_string());
+                out.push_token(raw);
+            } else if let Some(name) = raw.strip_prefix("pkg:") {
+                out.packages.insert(name.to_string());
+                out.push_token(raw);
+            } else if raw.starts_with('@') {
+                // Profiles are not plan nodes; ignore as no-op target.
+            } else {
+                out.recipes.insert(raw.clone());
+                out.packages.insert(raw.clone());
+                out.push_token(raw);
+            }
+        }
+        out
+    }
+
+    pub fn extend_recipes(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.push_token(&format!("cfg:{name}"));
+            self.recipes.insert(name);
+        }
+    }
+
+    pub fn extend_packages(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.push_token(&format!("pkg:{name}"));
+            self.packages.insert(name);
+        }
+    }
+
+    fn push_token(&mut self, raw: &str) {
+        if !self.tokens.iter().any(|t| t == raw) {
+            self.tokens.push(raw.to_string());
+        }
+    }
+
+    fn mark_matched(&mut self, name: &str, target: ExcludeTarget) {
+        for token in self.tokens.clone() {
+            if self.matched.contains(&token) {
+                continue;
+            }
+            let hit = if let Some(n) = token.strip_prefix("cfg:") {
+                target == ExcludeTarget::Recipe && n == name
+            } else if let Some(n) = token.strip_prefix("pkg:") {
+                target == ExcludeTarget::Package && n == name
+            } else {
+                token == name
+            };
+            if hit {
+                self.matched.push(token);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum RequireError {
-    #[error("Recipe '{recipe}' requires missing binary '{binary}'")]
-    MissingBinary { recipe: String, binary: String },
-    #[error("Recipe '{recipe}' requires missing path '{path}'")]
-    MissingPath { recipe: String, path: String },
-    #[error("Recipe '{recipe}' has invalid requires path '{raw}': {reason}")]
+pub enum DepFileError {
+    #[error("Recipe '{recipe}' requires missing file '{path}'")]
+    MissingFile { recipe: String, path: String },
+    #[error("Recipe '{recipe}' has invalid deps file '{raw}': {reason}")]
     InvalidPath {
         recipe: String,
         raw: String,
@@ -97,7 +173,7 @@ pub enum RequireError {
     },
 }
 
-/// Builds DAG by `depends_on`, checks missing deps/cycles.
+/// Builds DAG by `[deps].recipes`, checks missing deps/cycles.
 /// Returns recipe names in install order (dependencies before dependents).
 pub fn resolve_order(
     selected: &[String],
@@ -140,7 +216,7 @@ pub fn resolve_order(
             .ok_or_else(|| PlanError::MissingRecipe(name.to_string()))?;
 
         stack.push(name.to_string());
-        for dep in &entry.recipe.depends_on {
+        for dep in &entry.recipe.deps.recipes {
             if !all.contains_key(dep) {
                 return Err(PlanError::MissingRecipe(dep.clone()));
             }
@@ -172,47 +248,35 @@ pub fn resolve_order(
     Ok(out)
 }
 
-/// Checks `requires` for all recipes in plan. Collects ALL errors.
-#[allow(dead_code)] // spec API; exercised by unit tests
-pub fn validate_requires(
+/// Checks `[deps].files` for all recipes in plan. Collects ALL errors.
+pub fn validate_deps_files(
     ordered: &[String],
     all_recipes: &HashMap<String, RecipeEntry>,
     env: &dyn EnvProvider,
-) -> Result<(), Vec<RequireError>> {
-    let mut errors: Vec<RequireError> = Vec::new();
+) -> Result<(), Vec<DepFileError>> {
+    let mut errors: Vec<DepFileError> = Vec::new();
 
     for name in ordered {
         let Some(entry) = all_recipes.get(name) else {
-            // Should not happen if resolve_order was used, but don't panic.
-            errors.push(RequireError::InvalidPath {
+            errors.push(DepFileError::InvalidPath {
                 recipe: name.clone(),
                 raw: name.clone(),
-                reason: "recipe missing during requires validation".to_string(),
+                reason: "recipe missing during deps validation".to_string(),
             });
             continue;
         };
-        let req = &entry.recipe.requires;
 
-        for bin in &req.binaries {
-            if !binary_in_path(bin, env) {
-                errors.push(RequireError::MissingBinary {
-                    recipe: name.clone(),
-                    binary: bin.clone(),
-                });
-            }
-        }
-
-        for raw_path in &req.paths {
+        for raw_path in &entry.recipe.deps.files {
             match expand_path(raw_path, env) {
                 Ok(p) => {
                     if !p.exists() {
-                        errors.push(RequireError::MissingPath {
+                        errors.push(DepFileError::MissingFile {
                             recipe: name.clone(),
                             path: p.display().to_string(),
                         });
                     }
                 }
-                Err(e) => errors.push(RequireError::InvalidPath {
+                Err(e) => errors.push(DepFileError::InvalidPath {
                     recipe: name.clone(),
                     raw: raw_path.clone(),
                     reason: e.to_string(),
@@ -408,6 +472,12 @@ pub fn expand_profile(
 pub struct ExpandedProfile {
     pub recipes: Vec<String>,
     pub packages: Vec<String>,
+    /// Recipes filtered out by profile/CLI excludes (for tree rendering).
+    pub excluded_recipes: Vec<String>,
+    /// Packages filtered out by profile/CLI excludes (for tree rendering).
+    pub excluded_packages: Vec<String>,
+    /// `[WARN]` messages for exclude names that matched nothing.
+    pub warnings: Vec<String>,
 }
 
 #[allow(dead_code)] // spec API; exercised by unit tests
@@ -424,6 +494,17 @@ pub fn expand_profile_full(
     profiles: &HashMap<String, Profile>,
     all_recipes: &HashMap<String, RecipeEntry>,
 ) -> Result<ExpandedProfile, PlanError> {
+    expand_profile_with_exclusions(profile_name, profiles, all_recipes, &Exclusions::default())
+}
+
+/// Expands a profile with `extends`, applying `exclude_recipes` / `exclude_packages`
+/// from every profile in the inheritance chain plus CLI `extra` exclusions.
+pub fn expand_profile_with_exclusions(
+    profile_name: &str,
+    profiles: &HashMap<String, Profile>,
+    all_recipes: &HashMap<String, RecipeEntry>,
+    extra: &Exclusions,
+) -> Result<ExpandedProfile, PlanError> {
     if !profiles.contains_key(profile_name) {
         return Err(PlanError::MissingProfile(profile_name.to_string()));
     }
@@ -433,8 +514,8 @@ pub fn expand_profile_full(
         profiles: &HashMap<String, Profile>,
         all_recipes: &HashMap<String, RecipeEntry>,
         stack: &mut Vec<String>,
-        memo: &mut HashMap<String, ExpandedProfile>,
-    ) -> Result<ExpandedProfile, PlanError> {
+        memo: &mut HashMap<String, RawProfile>,
+    ) -> Result<RawProfile, PlanError> {
         if let Some(cached) = memo.get(name) {
             return Ok(cached.clone());
         }
@@ -452,7 +533,7 @@ pub fn expand_profile_full(
             .ok_or_else(|| PlanError::MissingProfile(name.to_string()))?;
 
         stack.push(name.to_string());
-        let mut out = ExpandedProfile::default();
+        let mut out = RawProfile::default();
         let mut seen_recipes: HashSet<String> = HashSet::new();
         let mut seen_packages: HashSet<String> = HashSet::new();
 
@@ -466,6 +547,16 @@ pub fn expand_profile_full(
             for p in expanded_parent.packages {
                 if seen_packages.insert(p.clone()) {
                     out.packages.push(p);
+                }
+            }
+            for r in expanded_parent.exclude_recipes {
+                if out.exclude_recipes.insert(r.clone()) {
+                    out.excluded_order_recipes.push(r);
+                }
+            }
+            for p in expanded_parent.exclude_packages {
+                if out.exclude_packages.insert(p.clone()) {
+                    out.excluded_order_packages.push(p);
                 }
             }
         }
@@ -483,6 +574,16 @@ pub fn expand_profile_full(
                 out.packages.push(pkg.clone());
             }
         }
+        for r in &profile.exclude_recipes {
+            if out.exclude_recipes.insert(r.clone()) {
+                out.excluded_order_recipes.push(r.clone());
+            }
+        }
+        for p in &profile.exclude_packages {
+            if out.exclude_packages.insert(p.clone()) {
+                out.excluded_order_packages.push(p.clone());
+            }
+        }
 
         stack.pop();
         memo.insert(name.to_string(), out.clone());
@@ -491,7 +592,137 @@ pub fn expand_profile_full(
 
     let mut memo = HashMap::new();
     let mut stack = Vec::new();
-    visit(profile_name, profiles, all_recipes, &mut stack, &mut memo)
+    let raw = visit(profile_name, profiles, all_recipes, &mut stack, &mut memo)?;
+
+    let mut exclusions = extra.clone();
+    exclusions.extend_recipes(raw.exclude_recipes.clone());
+    exclusions.extend_packages(raw.exclude_packages.clone());
+
+    let mut active_recipes = Vec::new();
+    for r in &raw.recipes {
+        if exclusions.recipes.contains(r) {
+            exclusions.mark_matched(r, ExcludeTarget::Recipe);
+        } else {
+            active_recipes.push(r.clone());
+        }
+    }
+    let mut active_packages = Vec::new();
+    for p in &raw.packages {
+        if exclusions.packages.contains(p) {
+            exclusions.mark_matched(p, ExcludeTarget::Package);
+        } else {
+            active_packages.push(p.clone());
+        }
+    }
+
+    let warnings = validate_exclusions(
+        &active_recipes,
+        all_recipes,
+        &exclusions,
+        &raw.packages,
+    )?;
+
+    Ok(ExpandedProfile {
+        recipes: active_recipes,
+        packages: active_packages,
+        excluded_recipes: raw
+            .excluded_order_recipes
+            .into_iter()
+            .chain(extra.recipes.iter().cloned())
+            .filter(|r| raw.recipes.contains(r))
+            .collect(),
+        excluded_packages: raw
+            .excluded_order_packages
+            .into_iter()
+            .chain(extra.packages.iter().cloned())
+            .filter(|p| raw.packages.contains(p))
+            .collect(),
+        warnings,
+    })
+}
+
+/// Raw, pre-exclusion profile contents accumulated through `extends`.
+#[derive(Debug, Clone, Default)]
+struct RawProfile {
+    recipes: Vec<String>,
+    packages: Vec<String>,
+    exclude_recipes: HashSet<String>,
+    exclude_packages: HashSet<String>,
+    excluded_order_recipes: Vec<String>,
+    excluded_order_packages: Vec<String>,
+}
+
+/// Checks that exclusions do not drop a hard dependency (`[deps].recipes` or
+/// `[deps].packages`) of any active recipe. Returns `[WARN]` messages for
+/// exclusion names that do not match any known recipe or package.
+pub fn validate_exclusions(
+    active_recipes: &[String],
+    all_recipes: &HashMap<String, RecipeEntry>,
+    exclusions: &Exclusions,
+    extra_known_packages: &[String],
+) -> Result<Vec<String>, PlanError> {
+    let ordered = resolve_order(active_recipes, all_recipes)?;
+
+    for name in &ordered {
+        let Some(entry) = all_recipes.get(name) else {
+            continue;
+        };
+        for dep in &entry.recipe.deps.recipes {
+            if exclusions.recipes.contains(dep) {
+                return Err(PlanError::CannotExclude {
+                    name: dep.clone(),
+                    required_by: name.clone(),
+                });
+            }
+        }
+        for pkg in &entry.recipe.deps.packages {
+            if exclusions.packages.contains(pkg) {
+                return Err(PlanError::CannotExclude {
+                    name: pkg.clone(),
+                    required_by: name.clone(),
+                });
+            }
+        }
+    }
+
+    let known_packages: HashSet<&str> = extra_known_packages
+        .iter()
+        .map(String::as_str)
+        .chain(
+            all_recipes
+                .values()
+                .flat_map(|e| e.recipe.deps.packages.iter().map(String::as_str)),
+        )
+        .chain(
+            ordered
+                .iter()
+                .filter_map(|n| all_recipes.get(n))
+                .flat_map(|e| e.recipe.deps.packages.iter().map(String::as_str)),
+        )
+        .collect();
+
+    let warnings = exclusions
+        .tokens
+        .iter()
+        .filter(|raw| {
+            if exclusions.matched.contains(raw) {
+                return false;
+            }
+            if let Some(name) = raw.strip_prefix("cfg:") {
+                !all_recipes.contains_key(name)
+            } else if let Some(name) = raw.strip_prefix("pkg:") {
+                !known_packages.contains(name)
+            } else {
+                !all_recipes.contains_key(raw.as_str())
+                    && !known_packages.contains(raw.as_str())
+            }
+        })
+        .map(|raw| {
+            format!("[WARN] exclude '{raw}' did not match any recipe or package")
+        })
+        .collect();
+
+    Ok(warnings)
 }
 
 /// Main planning function (read-only).
@@ -515,6 +746,12 @@ pub fn build_plan(
     )
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanResult {
+    pub actions: Vec<Action>,
+    pub warnings: Vec<String>,
+}
+
 /// Planning with package batching. `profile_packages` are merged with recipe packages.
 pub fn build_plan_with_packages(
     selected: &[String],
@@ -525,7 +762,44 @@ pub fn build_plan_with_packages(
     profile_packages: &[String],
     pm: Option<&dyn PackageManager>,
 ) -> Result<Vec<Action>, PlanError> {
-    let ordered = resolve_order(selected, all_recipes)?;
+    Ok(build_plan_with_exclusions(
+        selected,
+        configs_root,
+        default_target_dir,
+        all_recipes,
+        env,
+        profile_packages,
+        pm,
+        &Exclusions::default(),
+    )?
+    .actions)
+}
+
+/// Planning with exclusions, returning actions plus `[WARN]` messages.
+#[allow(clippy::too_many_arguments)]
+pub fn build_plan_with_exclusions(
+    selected: &[String],
+    configs_root: &Path,
+    default_target_dir: &Path,
+    all_recipes: &HashMap<String, RecipeEntry>,
+    env: &dyn EnvProvider,
+    profile_packages: &[String],
+    pm: Option<&dyn PackageManager>,
+    exclusions: &Exclusions,
+) -> Result<PlanResult, PlanError> {
+    let active_selected: Vec<String> = selected
+        .iter()
+        .filter(|r| !exclusions.recipes.contains(*r))
+        .cloned()
+        .collect();
+    let warnings = validate_exclusions(
+        &active_selected,
+        all_recipes,
+        exclusions,
+        profile_packages,
+    )?;
+
+    let ordered = resolve_order(&active_selected, all_recipes)?;
     let mut actions: Vec<Action> = Vec::new();
     let mut declared_packages: Vec<String> = Vec::new();
     let mut declared_seen: HashSet<String> = HashSet::new();
@@ -534,24 +808,23 @@ pub fn build_plan_with_packages(
         let entry = all_recipes
             .get(name)
             .ok_or_else(|| PlanError::MissingRecipe(name.clone()))?;
-        for pkg in &entry.recipe.packages {
+        for pkg in &entry.recipe.deps.packages {
             if declared_seen.insert(pkg.clone()) {
                 declared_packages.push(pkg.clone());
             }
         }
     }
     for pkg in profile_packages {
-        if declared_seen.insert(pkg.clone()) {
+        if !exclusions.packages.contains(pkg) && declared_seen.insert(pkg.clone()) {
             declared_packages.push(pkg.clone());
         }
     }
 
-    let mut missing_pkgs: Vec<String> = Vec::new();
     if let Some(pm) = pm {
         let installed = pm
             .filter_installed(&declared_packages)
             .map_err(|e| PlanError::PackageManager(e.to_string()))?;
-        missing_pkgs = declared_packages
+        let missing_pkgs: Vec<String> = declared_packages
             .iter()
             .filter(|p| !installed.contains(*p))
             .cloned()
@@ -559,28 +832,19 @@ pub fn build_plan_with_packages(
         if !missing_pkgs.is_empty() {
             actions.push(Action::InstallPackages {
                 manager: pm.name().to_string(),
-                packages: missing_pkgs.clone(),
+                packages: missing_pkgs,
             });
         }
     }
 
-    // Validate requires (aggregate), integrating missing_pkgs/check_provides.
-    let verify_bins =
-        match validate_requires_with_packages(&ordered, all_recipes, env, &missing_pkgs, pm) {
-            Ok(unknown_bins) => unknown_bins,
-            Err(req_errs) => {
-                let msg = req_errs
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(PlanError::InvalidPath(format!("requires failed: {msg}")));
-            }
-        };
-
-    // VerifyBins goes strictly after InstallPackages and before hooks/symlinks.
-    if !verify_bins.is_empty() {
-        actions.push(Action::VerifyBins { bins: verify_bins });
+    // Validate [deps].files (aggregate) after package installation planning.
+    if let Err(file_errs) = validate_deps_files(&ordered, all_recipes, env) {
+        let msg = file_errs
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(PlanError::InvalidPath(format!("deps.files failed: {msg}")));
     }
 
     for name in &ordered {
@@ -615,86 +879,7 @@ pub fn build_plan_with_packages(
         }
     }
 
-    Ok(actions)
-}
-
-/// Returns binaries whose provider is unknown after planned package installation;
-/// these become `Action::VerifyBins`.
-pub fn validate_requires_with_packages(
-    ordered: &[String],
-    all_recipes: &HashMap<String, RecipeEntry>,
-    env: &dyn EnvProvider,
-    missing_pkgs: &[String],
-    pm: Option<&dyn PackageManager>,
-) -> Result<Vec<String>, Vec<RequireError>> {
-    let mut errors: Vec<RequireError> = Vec::new();
-    let mut unknown_bins: Vec<String> = Vec::new();
-
-    for name in ordered {
-        let Some(entry) = all_recipes.get(name) else {
-            errors.push(RequireError::InvalidPath {
-                recipe: name.clone(),
-                raw: name.clone(),
-                reason: "recipe missing during requires validation".to_string(),
-            });
-            continue;
-        };
-        let req = &entry.recipe.requires;
-
-        for bin in &req.binaries {
-            if binary_in_path(bin, env) {
-                continue;
-            }
-            if let Some(pm) = pm
-                && !missing_pkgs.is_empty()
-            {
-                match pm.check_provides(missing_pkgs, bin) {
-                    BinCheck::Provided => continue,
-                    BinCheck::NotProvided => {
-                        errors.push(RequireError::MissingBinary {
-                            recipe: name.clone(),
-                            binary: bin.clone(),
-                        });
-                        continue;
-                    }
-                    BinCheck::Unknown => {
-                        if !unknown_bins.contains(bin) {
-                            unknown_bins.push(bin.clone());
-                        }
-                        continue;
-                    }
-                }
-            }
-            errors.push(RequireError::MissingBinary {
-                recipe: name.clone(),
-                binary: bin.clone(),
-            });
-        }
-
-        for raw_path in &req.paths {
-            match expand_path(raw_path, env) {
-                Ok(p) => {
-                    if !p.exists() {
-                        errors.push(RequireError::MissingPath {
-                            recipe: name.clone(),
-                            path: p.display().to_string(),
-                        });
-                    }
-                }
-                Err(e) => errors.push(RequireError::InvalidPath {
-                    recipe: name.clone(),
-                    raw: raw_path.clone(),
-                    reason: e.to_string(),
-                }),
-            }
-        }
-    }
-
-    if errors.is_empty() {
-        Ok(unknown_bins)
-    } else {
-        Err(errors)
-    }
+    Ok(PlanResult { actions, warnings })
 }
 
 fn resolve_recipe_target(
@@ -788,7 +973,7 @@ fn plan_links_for_recipe(
 mod tests {
     use super::*;
     use crate::env::default_target_dir;
-    use crate::model::{Recipe, Requires};
+    use crate::model::{Deps, Recipe};
     use std::fs;
     use std::os::unix::fs as unix_fs;
 
@@ -810,9 +995,12 @@ mod tests {
         )
     }
 
-    fn recipe_with_deps(deps: &[&str]) -> Recipe {
+    fn recipe_with_deps(recipes: &[&str]) -> Recipe {
         Recipe {
-            depends_on: deps.iter().map(|s| s.to_string()).collect(),
+            deps: Deps {
+                recipes: recipes.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
             ..Recipe::default()
         }
     }
@@ -936,7 +1124,7 @@ mod tests {
         assert_eq!(order.len(), 2);
     }
 
-    // REQ tests
+    // DEPS.FILES tests
 
     #[test]
     fn req_01_aggregates_errors() {
@@ -946,9 +1134,9 @@ mod tests {
         all.extend([entry(
             "A",
             Recipe {
-                requires: Requires {
-                    binaries: vec!["foo_bin_xyz_definitely_missing".to_string()],
-                    paths: vec![],
+                deps: Deps {
+                    files: vec!["/no/such/file/for/cfgr/test".to_string()],
+                    ..Default::default()
                 },
                 ..Recipe::default()
             },
@@ -957,17 +1145,17 @@ mod tests {
         all.extend([entry(
             "B",
             Recipe {
-                requires: Requires {
-                    binaries: vec![],
-                    paths: vec!["/no/such/file/for/cfgr/test".to_string()],
+                deps: Deps {
+                    files: vec!["$UNDEFINED_VAR_FOR_CFGR/file".to_string()],
+                    ..Default::default()
                 },
                 ..Recipe::default()
             },
             root,
         )]);
 
-        let e = env(&[("PATH", "")]);
-        let errs = validate_requires(&["A".to_string(), "B".to_string()], &all, &e).unwrap_err();
+        let e = env(&[]);
+        let errs = validate_deps_files(&["A".to_string(), "B".to_string()], &all, &e).unwrap_err();
         assert_eq!(errs.len(), 2);
     }
 
@@ -984,9 +1172,9 @@ mod tests {
         all.extend([entry(
             "fish",
             Recipe {
-                requires: Requires {
-                    binaries: vec![],
-                    paths: vec!["$XDG_CONFIG_HOME/fish/yy.fish".to_string()],
+                deps: Deps {
+                    files: vec!["$XDG_CONFIG_HOME/fish/yy.fish".to_string()],
+                    ..Default::default()
                 },
                 ..Recipe::default()
             },
@@ -997,7 +1185,7 @@ mod tests {
             ("HOME", "/home/u"),
             ("XDG_CONFIG_HOME", root.join("config").to_str().unwrap()),
         ]);
-        let res = validate_requires(&["fish".to_string()], &all, &e);
+        let res = validate_deps_files(&["fish".to_string()], &all, &e);
         assert!(res.is_ok(), "expected ok, got {res:?}");
     }
 
@@ -1502,11 +1690,10 @@ mod tests {
         assert_eq!(before, after);
     }
 
-    fn recipe_with_packages(pkgs: &[&str], binaries: &[&str]) -> Recipe {
+    fn recipe_with_packages(pkgs: &[&str]) -> Recipe {
         Recipe {
-            packages: pkgs.iter().map(|s| s.to_string()).collect(),
-            requires: Requires {
-                binaries: binaries.iter().map(|s| s.to_string()).collect(),
+            deps: Deps {
+                packages: pkgs.iter().map(|s| s.to_string()).collect(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1542,7 +1729,7 @@ mod tests {
         .enumerate()
         {
             let name = format!("r{i}");
-            let recipe = recipe_with_packages(&pkgs, &[]);
+            let recipe = recipe_with_packages(&pkgs);
             all.extend([entry(&name, recipe, &configs)]);
         }
         let selected: Vec<String> = (0..5).map(|i| format!("r{i}")).collect();
@@ -1594,7 +1781,7 @@ mod tests {
         let mut all = HashMap::new();
         all.extend([entry(
             "r",
-            recipe_with_packages(&["neovim", "git"], &[]),
+            recipe_with_packages(&["neovim", "git"]),
             &configs,
         )]);
 
@@ -1621,149 +1808,462 @@ mod tests {
         assert_eq!(pm.filter_calls.borrow().len(), 1);
     }
 
-    #[test]
-    fn t55_missing_binary_without_missing_packages_is_plan_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let configs = root.join("configs");
-        let e = empty_path_env(root);
-        let default_target = default_target_dir(&e).unwrap();
-
-        let mut all = HashMap::new();
-        all.extend([entry(
-            "r",
-            recipe_with_packages(&[], &["no_such_bin_xyz"]),
-            &configs,
-        )]);
-
-        let err = build_plan_with_packages(
-            &["r".to_string()],
-            &configs,
+    fn plan_with_exclusions(
+        selected: &[String],
+        profile_packages: &[String],
+        configs: &Path,
+        env: &HashMap<String, String>,
+        all: &HashMap<String, RecipeEntry>,
+        pm: &crate::pkg::testing::MockPackageManager,
+        cli_excludes: &[&str],
+    ) -> Result<PlanResult, PlanError> {
+        let default_target = default_target_dir(env).unwrap();
+        let exclusions = Exclusions::from_cli(
+            &cli_excludes
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        );
+        build_plan_with_exclusions(
+            selected,
+            configs,
             &default_target,
-            &all,
-            &e,
-            &[],
-            None,
+            all,
+            env,
+            profile_packages,
+            Some(pm),
+            &exclusions,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("no_such_bin_xyz"));
+    }
+
+    fn installed_packages(plan: &[Action]) -> Vec<String> {
+        plan.iter()
+            .find_map(|a| match a {
+                Action::InstallPackages { packages, .. } => Some(packages.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     #[test]
-    fn t56_check_provides_provided_no_verify_bins() {
+    fn t66_exclude_packages_removes_inherited_package() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
         let e = empty_path_env(root);
-        let default_target = default_target_dir(&e).unwrap();
-
-        let mut all = HashMap::new();
-        all.extend([entry(
-            "r",
-            recipe_with_packages(&["neovim"], &["nvim"]),
-            &configs,
-        )]);
-
-        let pm = crate::pkg::testing::MockPackageManager {
-            provides: BinCheck::Provided,
-            ..Default::default()
-        };
-        let plan = build_plan_with_packages(
-            &["r".to_string()],
-            &configs,
-            &default_target,
-            &all,
-            &e,
-            &[],
-            Some(&pm),
+        fs::write(
+            home.join(".config/niri"),
+            "",
         )
         .unwrap();
-        assert!(matches!(plan.first(), Some(Action::InstallPackages { .. })));
-        assert!(!plan.iter().any(|a| matches!(a, Action::VerifyBins { .. })));
+        let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
+
+        let mut profiles: HashMap<String, Profile> = HashMap::new();
+        profiles.insert(
+            "base".to_string(),
+            Profile {
+                recipes: vec!["niri".to_string()],
+                packages: vec!["firefox".to_string(), "neovim".to_string()],
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "work".to_string(),
+            Profile {
+                extends: vec!["base".to_string()],
+                exclude_packages: vec!["firefox".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let expanded = expand_profile_with_exclusions("work", &profiles, &all, &Exclusions::default())
+            .unwrap();
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &expanded.recipes,
+            &expanded.packages,
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(installed_packages(&result.actions), vec!["neovim"]);
+        assert!(expanded.excluded_packages.contains(&"firefox".to_string()));
     }
 
     #[test]
-    fn t57_check_provides_not_provided_is_plan_error() {
+    fn t67_exclude_recipes_removes_recipe_and_its_packages() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
         let e = empty_path_env(root);
-        let default_target = default_target_dir(&e).unwrap();
 
         let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
         all.extend([entry(
-            "r",
-            recipe_with_packages(&["neovim"], &["nvim"]),
+            "mako",
+            recipe_with_packages(&["mako-pkg"]),
             &configs,
         )]);
 
-        let pm = crate::pkg::testing::MockPackageManager {
-            provides: BinCheck::NotProvided,
-            ..Default::default()
-        };
-        let err = build_plan_with_packages(
-            &["r".to_string()],
+        let mut profiles: HashMap<String, Profile> = HashMap::new();
+        profiles.insert(
+            "base".to_string(),
+            Profile {
+                recipes: vec!["niri".to_string(), "mako".to_string()],
+                packages: vec!["neovim".to_string()],
+                ..Default::default()
+            },
+        );
+        profiles.insert(
+            "desktop".to_string(),
+            Profile {
+                extends: vec!["base".to_string()],
+                exclude_recipes: vec!["mako".to_string()],
+                ..Default::default()
+            },
+        );
+
+        let expanded =
+            expand_profile_with_exclusions("desktop", &profiles, &all, &Exclusions::default())
+                .unwrap();
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &expanded.recipes,
+            &expanded.packages,
             &configs,
-            &default_target,
-            &all,
             &e,
+            &all,
+            &pm,
             &[],
-            Some(&pm),
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("nvim"));
+        .unwrap();
+        assert!(result.actions.iter().all(|a| match a {
+            Action::RunPreHook { recipe, .. }
+            | Action::RunPostHook { recipe, .. }
+            | Action::Symlink { recipe, .. }
+            | Action::Copy { recipe, .. }
+            | Action::Skip { recipe, .. }
+            | Action::Conflict { recipe, .. } => recipe != "mako",
+            _ => true,
+        }));
+        assert_eq!(installed_packages(&result.actions), vec!["neovim"]);
     }
 
     #[test]
-    fn t58_check_provides_unknown_adds_verify_bins_after_install() {
+    fn t68_cli_exclude_filters_recipe_and_same_named_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
+        let e = empty_path_env(root);
+
+        let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
+        all.extend([entry(
+            "mako",
+            recipe_with_packages(&["mako"]),
+            &configs,
+        )]);
+
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &["niri".to_string(), "mako".to_string()],
+            &["mako".to_string(), "neovim".to_string()],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["mako"],
+        )
+        .unwrap();
+        assert_eq!(installed_packages(&result.actions), vec!["neovim"]);
+        assert!(result.actions.iter().all(|a| match a {
+            Action::RunPreHook { recipe, .. }
+            | Action::RunPostHook { recipe, .. }
+            | Action::Symlink { recipe, .. }
+            | Action::Copy { recipe, .. }
+            | Action::Skip { recipe, .. }
+            | Action::Conflict { recipe, .. } => recipe != "mako",
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn t69_excluding_hard_dependency_fails_on_plan() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let configs = root.join("configs");
         let e = empty_path_env(root);
-        let default_target = default_target_dir(&e).unwrap();
 
-        let mut recipe = recipe_with_packages(&["neovim"], &["nvim"]);
-        recipe.prehook = vec![Hook::EnsureDir {
-            path: "/tmp/unused".to_string(),
-        }];
         let mut all = HashMap::new();
-        all.extend([entry("r", recipe, &configs)]);
+        all.extend([entry("fish", Recipe::default(), &configs)]);
+        all.extend([entry("yazi", recipe_with_deps(&["fish"]), &configs)]);
 
-        let pm = crate::pkg::testing::MockPackageManager {
-            provides: BinCheck::Unknown,
-            ..Default::default()
-        };
-        let plan = build_plan_with_packages(
-            &["r".to_string()],
-            &configs,
-            &default_target,
-            &all,
-            &e,
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let err = plan_with_exclusions(
+            &["yazi".to_string(), "fish".to_string()],
             &[],
-            Some(&pm),
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["fish"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::CannotExclude {
+                name: "fish".to_string(),
+                required_by: "yazi".to_string()
+            }
+        );
+        assert!(err.to_string().contains("Cannot exclude fish: required by yazi"));
+
+        // Same for a package hard-declared by an active recipe.
+        let mut all2 = HashMap::new();
+        all2.extend([entry(
+            "minvim",
+            recipe_with_packages(&["neovim"]),
+            &configs,
+        )]);
+        let err = plan_with_exclusions(
+            &["minvim".to_string()],
+            &["neovim".to_string()],
+            &configs,
+            &e,
+            &all2,
+            &pm,
+            &["neovim"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::CannotExclude {
+                name: "neovim".to_string(),
+                required_by: "minvim".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn t70_unknown_exclude_warns_without_failing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
+        let e = empty_path_env(root);
+
+        let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
+
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &["niri".to_string()],
+            &[],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["unknown"],
         )
         .unwrap();
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].starts_with("[WARN]"));
+        assert!(result.warnings[0].contains("unknown"));
+    }
 
-        let install_pos = plan
+    #[test]
+    fn t75_deps_files_checked_on_plan_with_env_expansion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
+        let mut e = empty_path_env(root);
+        e.insert("CFGR_TEST_FILE_DIR".to_string(), home.to_str().unwrap().to_string());
+
+        let mut all = HashMap::new();
+        all.extend([entry(
+            "niri",
+            Recipe {
+                deps: Deps {
+                    files: vec!["$CFGR_TEST_FILE_DIR/.config/niri".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &configs,
+        )]);
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        assert!(plan_with_exclusions(
+            &["niri".to_string()],
+            &[],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &[],
+        )
+        .is_ok());
+
+        all.extend([entry(
+            "broken",
+            Recipe {
+                deps: Deps {
+                    files: vec!["$CFGR_TEST_FILE_DIR/missing-file".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &configs,
+        )]);
+        let err = plan_with_exclusions(
+            &["broken".to_string()],
+            &[],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("deps.files failed"));
+        assert!(err.to_string().contains("missing-file"));
+    }
+
+    #[test]
+    fn t77_cfg_prefixed_exclude_keeps_same_named_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
+        let e = empty_path_env(root);
+
+        let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
+        all.extend([entry("mako", Recipe::default(), &configs)]);
+
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &["niri".to_string(), "mako".to_string()],
+            &["mako".to_string()],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["cfg:mako"],
+        )
+        .unwrap();
+        assert_eq!(installed_packages(&result.actions), vec!["mako"]);
+        assert!(result.warnings.is_empty());
+        assert!(result.actions.iter().all(|a| match a {
+            Action::Symlink { recipe, .. } | Action::Copy { recipe, .. } => recipe != "mako",
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn t78_pkg_prefixed_exclude_keeps_same_named_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(home.join(".config/niri"), "").unwrap();
+        let e = empty_path_env(root);
+
+        let mut all = HashMap::new();
+        all.extend([entry("niri", Recipe::default(), &configs)]);
+        all.extend([entry("mako", Recipe::default(), &configs)]);
+
+        let pm = crate::pkg::testing::MockPackageManager::default();
+        let result = plan_with_exclusions(
+            &["niri".to_string(), "mako".to_string()],
+            &["mako".to_string()],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["pkg:mako"],
+        )
+        .unwrap();
+        assert!(installed_packages(&result.actions).is_empty());
+        assert!(result.warnings.is_empty());
+        assert!(result
+            .actions
             .iter()
-            .position(|a| matches!(a, Action::InstallPackages { .. }))
-            .unwrap();
-        let verify_pos = plan
-            .iter()
-            .position(|a| matches!(a, Action::VerifyBins { bins } if bins == &vec!["nvim".to_string()]))
-            .unwrap();
-        assert_eq!(install_pos, 0);
-        assert_eq!(verify_pos, 1);
-        let tail = &plan[verify_pos + 1..];
-        let hook_pos = tail
-            .iter()
-            .position(|a| matches!(a, Action::RunPreHook { .. }))
-            .unwrap();
-        let link_pos = tail
-            .iter()
-            .position(|a| matches!(a, Action::Symlink { .. }))
-            .unwrap();
-        assert!(hook_pos < link_pos);
+            .any(|a| matches!(a, Action::Symlink { recipe, .. } if recipe == "mako")));
+    }
+
+    #[test]
+    fn t79_typed_excludes_conflict_with_active_deps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let configs = root.join("configs");
+        let e = empty_path_env(root);
+
+        let mut all = HashMap::new();
+        all.extend([entry("fish", Recipe::default(), &configs)]);
+        all.extend([entry("yazi", recipe_with_deps(&["fish"]), &configs)]);
+        let pm = crate::pkg::testing::MockPackageManager::default();
+
+        let err = plan_with_exclusions(
+            &["yazi".to_string(), "fish".to_string()],
+            &[],
+            &configs,
+            &e,
+            &all,
+            &pm,
+            &["cfg:fish"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::CannotExclude {
+                name: "fish".to_string(),
+                required_by: "yazi".to_string()
+            }
+        );
+
+        let mut all2 = HashMap::new();
+        all2.extend([entry(
+            "minvim",
+            recipe_with_packages(&["neovim"]),
+            &configs,
+        )]);
+        let err = plan_with_exclusions(
+            &["minvim".to_string()],
+            &[],
+            &configs,
+            &e,
+            &all2,
+            &pm,
+            &["pkg:neovim"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            PlanError::CannotExclude {
+                name: "neovim".to_string(),
+                required_by: "minvim".to_string()
+            }
+        );
     }
 
     fn snapshot_tree(root: &Path) -> Vec<(String, SnapshotEntry)> {

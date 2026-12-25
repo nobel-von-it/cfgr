@@ -4,14 +4,6 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum BinCheck {
-    Provided,
-    NotProvided,
-    #[default]
-    Unknown,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PkgError {
     #[error("Package manager binary not found in PATH: {0}")]
@@ -42,7 +34,6 @@ pub trait PackageManager {
     fn install(&self, pkgs: &[String]) -> Result<(), PkgError>;
     fn remove(&self, pkgs: &[String]) -> Result<(), PkgError>;
     fn list_explicit(&self) -> Result<HashSet<String>, PkgError>;
-    fn check_provides(&self, pkgs: &[String], bin: &str) -> BinCheck;
 }
 
 pub fn detect_package_manager(
@@ -99,9 +90,6 @@ impl PackageManager for Pacman {
     fn list_explicit(&self) -> Result<HashSet<String>, PkgError> {
         list_explicit_pacman()
     }
-    fn check_provides(&self, pkgs: &[String], bin: &str) -> BinCheck {
-        check_provides_pacman_file_db(pkgs, bin)
-    }
 }
 
 impl PackageManager for Paru {
@@ -120,11 +108,6 @@ impl PackageManager for Paru {
     fn list_explicit(&self) -> Result<HashSet<String>, PkgError> {
         list_explicit_pacman()
     }
-    fn check_provides(&self, pkgs: &[String], bin: &str) -> BinCheck {
-        // Conservative: AUR helpers may install packages not in pacman -Fl; avoid false negative.
-        let _ = (pkgs, bin);
-        BinCheck::Unknown
-    }
 }
 
 impl PackageManager for Yay {
@@ -142,10 +125,6 @@ impl PackageManager for Yay {
     }
     fn list_explicit(&self) -> Result<HashSet<String>, PkgError> {
         list_explicit_pacman()
-    }
-    fn check_provides(&self, pkgs: &[String], bin: &str) -> BinCheck {
-        let _ = (pkgs, bin);
-        BinCheck::Unknown
     }
 }
 
@@ -279,46 +258,6 @@ pub fn detect_for_plan(
     Ok(None)
 }
 
-fn check_provides_pacman_file_db(pkgs: &[String], bin: &str) -> BinCheck {
-    if pkgs.is_empty() {
-        return BinCheck::NotProvided;
-    }
-    // Use pacman -Fl for listed packages and look for common bin paths.
-    // If file DB is unavailable, return Unknown (DoD requires no failure on fresh system).
-    let mut cmd = Command::new("pacman");
-    cmd.arg("-Fl").arg("--");
-    for p in pkgs {
-        cmd.arg(p);
-    }
-    let out = match cmd.output() {
-        Ok(o) => o,
-        Err(_) => return BinCheck::Unknown,
-    };
-    if !out.status.success() {
-        // Fresh system without -Fy / missing file DB / package not in sync db.
-        return BinCheck::Unknown;
-    }
-    let stdout = match String::from_utf8(out.stdout) {
-        Ok(s) => s,
-        Err(_) => return BinCheck::Unknown,
-    };
-    let suffixes = [
-        format!("/usr/bin/{bin}"),
-        format!("/bin/{bin}"),
-        format!("/usr/local/bin/{bin}"),
-    ];
-    for line in stdout.lines() {
-        // format: "<pkg> <path>"
-        let Some((_pkg, path)) = line.split_once(' ') else {
-            continue;
-        };
-        let path = path.trim();
-        if suffixes.iter().any(|s| path == s) {
-            return BinCheck::Provided;
-        }
-    }
-    BinCheck::NotProvided
-}
 
 /// Returns sorted explicit packages that are not declared by any active profile/recipe.
 pub fn unaccounted_explicit(
@@ -330,7 +269,7 @@ pub fn unaccounted_explicit(
     out
 }
 
-pub fn binary_in_path(bin: &str, env: &dyn EnvProvider) -> bool {
+fn binary_in_path(bin: &str, env: &dyn EnvProvider) -> bool {
     if bin.contains('/') {
         return Path::new(bin).is_file();
     }
@@ -363,13 +302,11 @@ fn is_executable_file(path: &Path) -> bool {
 pub(crate) mod testing {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
 
     #[derive(Debug, Default)]
     pub(crate) struct MockPackageManager {
         pub installed: HashSet<String>,
         pub explicit: HashSet<String>,
-        pub provides: BinCheck,
         pub filter_calls: RefCell<Vec<Vec<String>>>,
         pub install_calls: RefCell<Vec<Vec<String>>>,
         pub remove_calls: RefCell<Vec<Vec<String>>>,
@@ -398,9 +335,6 @@ pub(crate) mod testing {
         fn list_explicit(&self) -> Result<HashSet<String>, PkgError> {
             Ok(self.explicit.clone())
         }
-        fn check_provides(&self, _pkgs: &[String], _bin: &str) -> BinCheck {
-            self.provides
-        }
     }
 
     pub(crate) fn make_fake_executable(dir: &Path, name: &str) {
@@ -413,12 +347,6 @@ pub(crate) mod testing {
             perms.set_mode(0o755);
             std::fs::set_permissions(&path, perms).unwrap();
         }
-    }
-
-    pub(crate) fn path_env(dir: &Path) -> HashMap<String, String> {
-        let mut env = HashMap::new();
-        env.insert("PATH".to_string(), dir.to_string_lossy().to_string());
-        env
     }
 }
 
